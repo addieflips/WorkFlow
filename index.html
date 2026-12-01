@@ -254,6 +254,12 @@
   .pin-menu.open{ display:flex; }
   .pin-menu button{ background:none; border:none; text-align:left; font-size:12.5px; padding:6px 8px; border-radius:6px; cursor:pointer; color:var(--ink); }
   .pin-menu button:hover{ background:var(--primary-soft); color:var(--primary-dark); }
+  .pin-menu button.on{ font-weight:700; }
+  .pin-menu-head{ font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); padding:6px 8px 2px; }
+  .pin-menu-head:not(:first-child){ border-top:1px solid var(--border); margin-top:4px; padding-top:8px; }
+  .prio-flag{ position:absolute; top:-9px; right:12px; font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.03em; padding:2px 8px; border-radius:999px; border:1px solid; background:#fff; }
+  .prio-high{ color:#B0352B; border-color:#F3C2BD; background:#FDECEA; }
+  .prio-low{ color:var(--muted); border-color:var(--border); }
   .addcard-tile{ border:1.5px dashed var(--border); border-radius:16px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; color:var(--muted); cursor:pointer; min-height:170px; }
   .addcard-tile:hover{ color:var(--primary-dark); border-color:var(--primary); }
   .tag-pill{ font-size:11px; font-weight:600; padding:2px 8px; border-radius:999px; background:var(--primary-soft); color:var(--primary-dark); }
@@ -1417,6 +1423,16 @@ const PIN_OPTIONS = [
 ];
 const PIN_LABELS = { remaining: 'remaining', open: 'open tasks' };
 
+// A card's own priority, chosen from its menu. It decides the order on Home
+// before due dates do: every High card comes ahead of every Normal card, and
+// Low cards sink to the end. Within one level the due-date order still applies.
+const CARD_PRIORITY_OPTIONS = [
+  { val: 'high', label: 'High — show first' },
+  { val: 'normal', label: 'Normal' },
+  { val: 'low', label: 'Low — show last' },
+];
+const CARD_PRIORITY_WEIGHT = { high: 0, normal: 1, low: 2 };
+
 // Which card's pin menu is open. Held here rather than as a DOM class so a
 // background re-render doesn't close it mid-click.
 let openPinMenu = null;
@@ -1426,6 +1442,7 @@ function ensureCategoryDefaults(c){
   // Notes were removed from the cards. Any card still pinned to one shows a
   // count instead. Existing noteText is left in the data, just not displayed.
   if (c.featuredStat === 'note') c.featuredStat = 'remaining';
+  if (!CARD_PRIORITY_WEIGHT.hasOwnProperty(c.priority)) c.priority = 'normal';
 
   // A card can hold more than one process — a swap with downline and one
   // without are different sequences under the same case type. Older cards
@@ -1446,7 +1463,8 @@ function activeProcess(c){
   return c.processes.find(p => p.id === want) || c.processes[0];
 }
 
-// Cards are ordered by WHEN their work is due, soonest first. A card whose
+// Within a priority level (see CARD_PRIORITY_OPTIONS), cards are ordered by
+// WHEN their work is due, soonest first. A card whose
 // earliest unfinished due date is three weeks ago outranks one due yesterday,
 // which outranks today, which outranks Friday. Cards with only a remaining
 // count come next, then everything else.
@@ -1479,6 +1497,9 @@ function sortedHomeCards(key){
   return items
     .map((it, i) => Object.assign({}, it, cardPriority(it.id, key), { origIndex: i }))
     .sort((a,b) => {
+      const pa = CARD_PRIORITY_WEIGHT[(a.cat && a.cat.priority) || 'normal'] ?? 1;
+      const pb = CARD_PRIORITY_WEIGHT[(b.cat && b.cat.priority) || 'normal'] ?? 1;
+      if (pa !== pb) return pa - pb;
       if (a.rank !== b.rank) return a.rank - b.rank;
       if (a.due && b.due && a.due !== b.due) return a.due < b.due ? -1 : 1;
       return a.origIndex - b.origIndex;
@@ -2507,13 +2528,17 @@ function categoryCard(c, key, tone, due){
   return `
     <div class="card dcard${tone ? ' tone-'+tone : ''}">
       ${tone ? `<span class="tone-flag">${toneLabel(tone, due)}</span>` : ''}
+      ${c.priority === 'high' ? `<span class="prio-flag prio-high" title="High priority: shown first">▲ High</span>` : c.priority === 'low' ? `<span class="prio-flag prio-low" title="Low priority: shown last">▼ Low</span>` : ''}
       <div class="dcard-head">
         <button data-open-card="${c.id}" class="dcard-title dcard-title-btn" title="Open this card">${escapeHtml(c.label)}</button>
         <button data-qa-open="${c.id}" class="icon-btn" title="Add a task to ${escapeAttr(c.label)}" style="width:26px;height:26px;margin-left:auto;">${icon('plus',13)}</button>
         <button data-rescan-card="${c.id}" class="icon-btn" title="Pull in tasks matching this card's name" style="width:26px;height:26px;">${icon('refresh',13)}</button>
-        <button data-pin-toggle="${c.id}" class="icon-btn" title="Change pinned stat" style="width:26px;height:26px;">${icon('pin',13)}</button>
+        <button data-pin-toggle="${c.id}" class="icon-btn" title="Priority and pinned stat" style="width:26px;height:26px;">${icon('pin',13)}</button>
         <div class="pin-menu${openPinMenu === c.id ? ' open' : ''}" data-pin-menu="${c.id}">
-          ${PIN_OPTIONS.map(o => `<button data-pin-choose="${c.id}" data-choose-val="${o.val}">${o.label}</button>`).join('')}
+          <div class="pin-menu-head">Priority</div>
+          ${CARD_PRIORITY_OPTIONS.map(o => `<button data-prio-choose="${c.id}" data-choose-val="${o.val}"${c.priority === o.val ? ' class="on"' : ''}>${c.priority === o.val ? '✓ ' : ''}${o.label}</button>`).join('')}
+          <div class="pin-menu-head">Pinned stat</div>
+          ${PIN_OPTIONS.map(o => `<button data-pin-choose="${c.id}" data-choose-val="${o.val}"${c.featuredStat === o.val ? ' class="on"' : ''}>${c.featuredStat === o.val ? '✓ ' : ''}${o.label}</button>`).join('')}
         </div>
       </div>
       ${statHtml}
@@ -5630,6 +5655,15 @@ function attachHandlers(){
     const cat = state.categories.find(c=>c.id===id);
     if (!cat) return;
     cat.featuredStat = val;
+    openPinMenu = null;
+    saveState(); render();
+  });
+
+  document.querySelectorAll('[data-prio-choose]').forEach(el => el.onclick = (e) => {
+    e.stopPropagation();
+    const cat = state.categories.find(c => c.id === el.getAttribute('data-prio-choose'));
+    if (!cat) return;
+    cat.priority = el.getAttribute('data-choose-val');
     openPinMenu = null;
     saveState(); render();
   });
