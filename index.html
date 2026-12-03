@@ -210,6 +210,9 @@
   .count-edit input{ font-size:12.5px; padding:6px 8px; }
   .dcard-bar{ height:5px; border-radius:3px; background:var(--border); overflow:hidden; margin-bottom:12px; }
   .dcard-bar-fill{ height:100%; background:var(--primary); }
+  .dcard-bar{ display:flex; }
+  .dcard-bar-hold{ height:100%; background:repeating-linear-gradient(45deg, #D9A441 0 4px, #EBC983 4px 8px); }
+  .count-hold{ background:#FDF7EA; }
   .dcard-tasks{ display:flex; flex-direction:column; gap:5px; margin-bottom:10px; }
   .card-task-row{ display:flex; align-items:flex-start; gap:7px; font-size:13px; }
   .card-task-row > input[type=checkbox]{ margin-top:6px; }
@@ -703,7 +706,7 @@ const DEFAULT_STATE = {
   deadlineRules: [],      // custom rules you add
   committeeMeetings: {},  // { 'YYYY-MM': { first:'YYYY-MM-DD', second:'YYYY-MM-DD' } }
   teamGoal: null,    // { text, notes, target, progress, done, duration, startDate, endDate, repeat }
-  dailyCounts: {},   // { 'YYYY-MM-DD': { [categoryId]: { assigned, completed, carried } } }
+  dailyCounts: {},   // { 'YYYY-MM-DD': { [categoryId]: { assigned, completed, onHold, holdDone, carried, carriedHold } } }
   countsCarriedFor: null,  // last day unfinished counts were rolled forward into
   ctCardLinks: {},   // contact tracking type -> the card whose steps to show
   tasks: [],         // { id, text, done, createdDate, completedDate }
@@ -1498,7 +1501,7 @@ function cardPriority(catId, key){
 
   if (catId !== null) {
     const rec = (state.dailyCounts[key] && state.dailyCounts[key][catId]) || { assigned:0, completed:0 };
-    if (Math.max(0, rec.assigned - rec.completed) > 0) return { rank: 1, due: null, tone: 'green' };
+    if (countRemaining(rec) > 0) return { rank: 1, due: null, tone: 'green' };
   }
   return { rank: 2, due: null, tone: '' };
 }
@@ -1517,6 +1520,13 @@ function sortedHomeCards(key){
     });
 }
 
+// A card's day record: assigned, completed (done), onHold (put on hold or in
+// review), holdDone (of those, finished). Work on hold isn't workable, so it
+// comes off what's remaining; once it's finished it counts as done for the day.
+function countRemaining(r){ return Math.max(0, (r.assigned || 0) - (r.completed || 0) - (r.onHold || 0)); }
+function countHoldLeft(r){ return Math.max(0, (r.onHold || 0) - (r.holdDone || 0)); }
+function countDone(r){ return (r.completed || 0) + (r.holdDone || 0); }
+
 // Counts used to reset to zero every midnight, so anything assigned and not
 // finished simply vanished. Whatever was still outstanding on the last day you
 // used the app gets rolled into today's assigned instead. Runs once per day —
@@ -1532,13 +1542,18 @@ function carryForwardCounts(key){
     const today = state.dailyCounts[key] = state.dailyCounts[key] || {};
     Object.keys(state.dailyCounts[prev]).forEach(catId => {
       const rec = state.dailyCounts[prev][catId] || {};
-      const left = Math.max(0, (rec.assigned||0) - (rec.completed||0));
-      if (!left) return;
+      const left = countRemaining(rec);
+      // Still on hold stays on hold: it carries into On hold, not Assigned.
+      // On-hold items are also part of Assigned (Remaining = Assigned − Done −
+      // On hold), so they're added to both.
+      const held = countHoldLeft(rec);
+      if (!left && !held) return;
       const cur = today[catId] = today[catId] || { assigned:0, completed:0 };
       // Don't stomp on numbers already entered for today.
-      if (cur.assigned === 0 && cur.completed === 0){
-        cur.assigned = left;
-        cur.carried = left;
+      if (!cur.assigned && !cur.completed && !cur.onHold && !cur.holdDone){
+        cur.assigned = left + held;
+        if (left + held) cur.carried = left + held;
+        if (held) { cur.onHold = held; cur.carriedHold = held; }
       }
     });
   }
@@ -1682,17 +1697,18 @@ function workspaceHeader(title, sub){
 //   Completed   = today's "done" counts, plus tasks ticked off today
 function summaryMetrics(key){
   const counts = state.dailyCounts[key] || {};
-  let remaining = 0, doneCount = 0;
+  let remaining = 0, doneCount = 0, onHold = 0;
   state.categories.forEach(c => {
     const r = counts[c.id];
     if (!r) return;
-    remaining += Math.max(0, (r.assigned || 0) - (r.completed || 0));
-    doneCount += r.completed || 0;
+    remaining += countRemaining(r);
+    doneCount += countDone(r);
+    onHold += countHoldLeft(r);
   });
   const open = state.tasks.filter(t => !t.done);
   const soonEnd = keyFromDate(new Date(dateFromKey(key).getTime() + 3 * 86400000));
   return {
-    remaining, open: open.length,
+    remaining, onHold, open: open.length,
     overdue: open.filter(t => t.dueDate && t.dueDate < key),
     dueSoon: open.filter(t => t.dueDate && t.dueDate >= key && t.dueDate <= soonEnd),
     dueToday: open.filter(t => t.dueDate === key).length,
@@ -1710,7 +1726,7 @@ function summaryRow(key){
     </button>`;
   return `
     <div class="summary-row">
-      ${tile('open', 'Total remaining', m.remaining, `${m.open} open task${m.open === 1 ? '' : 's'}`, '')}
+      ${tile('open', 'Total remaining', m.remaining, `${m.open} open task${m.open === 1 ? '' : 's'}${m.onHold ? ` · ${m.onHold} on hold` : ''}`, '')}
       ${tile('overdue', 'Overdue', m.overdue.length, m.overdue.length ? `oldest ${oldest} day${oldest === 1 ? '' : 's'}` : 'nothing late', m.overdue.length ? 'is-overdue' : '')}
       ${tile('soon', 'Due soon', m.dueSoon.length, `${m.dueToday} today · next 3 days`, m.dueSoon.length ? 'is-soon' : '')}
       ${tile('done', 'Completed today', m.doneCount, `${m.tasksDone} task${m.tasksDone === 1 ? '' : 's'} checked off`, m.doneCount || m.tasksDone ? 'is-ok' : '')}
@@ -2578,8 +2594,12 @@ function generalCard(key, tone, due){
 function categoryCard(c, key, tone, due){
   ensureCategoryDefaults(c);
   const rec = (state.dailyCounts[key] && state.dailyCounts[key][c.id]) || { assigned:0, completed:0 };
-  const remaining = Math.max(0, rec.assigned - rec.completed);
-  const pct = rec.assigned > 0 ? Math.min(100, Math.round((rec.completed/rec.assigned)*100)) : 0;
+  const remaining = countRemaining(rec);
+  const holdLeft = countHoldLeft(rec);
+  // Bar: done (incl. finished holds) in green, still on hold striped, the rest empty.
+  const doneN = countDone(rec);
+  const pct = rec.assigned > 0 ? Math.min(100, Math.round((doneN/rec.assigned)*100)) : 0;
+  const holdPct = rec.assigned > 0 ? Math.min(100 - pct, Math.round((holdLeft/rec.assigned)*100)) : 0;
   const catTasks = state.tasks.filter(t => taskCategoryIds(t).includes(c.id));
   const visible = catTasks.filter(t => !t.done);
   const openCount = visible.length;
@@ -2606,12 +2626,14 @@ function categoryCard(c, key, tone, due){
       </div>
       ${statHtml}
       ${asideNote}
-      <p class="hint" style="margin:2px 0 8px;">${rec.assigned} assigned · ${rec.completed} done${rec.carried ? ` · ${rec.carried} carried over` : ''}</p>
+      <p class="hint" style="margin:2px 0 8px;">${rec.assigned} assigned · ${doneN} done${holdLeft ? ` · ${holdLeft} on hold` : ''}${rec.carried ? ` · ${rec.carried} carried over` : ''}</p>
       <div class="count-edit">
         <label class="count-field"><span>Assigned</span><input type="number" min="0" data-count-field="${c.id}_assigned" value="${rec.assigned}" aria-label="Assigned today" /></label>
         <label class="count-field"><span>Done</span><input type="number" min="0" data-count-field="${c.id}_completed" value="${rec.completed}" aria-label="Done today" /></label>
+        <label class="count-field count-hold" title="Being reviewed or on hold. Comes off Remaining."><span>On hold</span><input type="number" min="0" data-count-field="${c.id}_onHold" value="${rec.onHold || 0}" aria-label="On hold today" /></label>
+        <label class="count-field count-hold" title="On-hold items now finished. Counts as done."><span>Hold done</span><input type="number" min="0" data-count-field="${c.id}_holdDone" value="${rec.holdDone || 0}" aria-label="On hold finished today" /></label>
       </div>
-      <div class="dcard-bar"><div class="dcard-bar-fill" style="width:${pct}%;"></div></div>
+      <div class="dcard-bar"><div class="dcard-bar-fill" style="width:${pct}%;"></div>${holdPct ? `<div class="dcard-bar-hold" style="width:${holdPct}%;"></div>` : ''}</div>
       <div class="dcard-tasks">
         ${visible.length ? cardTaskRows(visible, c.id) : `<p class="card-empty">No open tasks</p>`}
       </div>
@@ -2990,11 +3012,12 @@ function viewDashboard(){
       const stored = state.dailyCounts[k] && state.dailyCounts[k][c.id];
       const rec = stored || { assigned:0, completed:0 };
       assigned += Math.max(0, rec.assigned - (rec.carried || 0));
-      completed += rec.completed;
+      completed += countDone(rec);
       if (stored) last = stored;
       return rec;
     });
-    const remaining = last ? Math.max(0, last.assigned - last.completed) : 0;
+    // Left includes anything still on hold: it's not finished yet.
+    const remaining = last ? countRemaining(last) + countHoldLeft(last) : 0;
 
     return { cat: c, assigned, completed, remaining, perDay };
   });
@@ -3044,7 +3067,7 @@ function viewDashboard(){
             ${rows.map(r => `
               <tr>
                 <td style="text-align:left; font-weight:600;">${escapeHtml(r.cat.label)}</td>
-                ${r.perDay.map((rec,i) => `<td${dayKeys[i]===todayK?' class="wk-today"':''}>${rec.completed ? rec.completed : '<span class="wk-zero">·</span>'}</td>`).join('')}
+                ${r.perDay.map((rec,i) => `<td${dayKeys[i]===todayK?' class="wk-today"':''}>${countDone(rec) ? countDone(rec) : '<span class="wk-zero">·</span>'}</td>`).join('')}
                 <td style="font-weight:700;">${r.completed}</td>
                 <td class="${r.remaining>0?'wk-left':''}">${r.remaining}</td>
               </tr>
@@ -3054,7 +3077,7 @@ function viewDashboard(){
             <tr>
               <td style="text-align:left; font-weight:700;">Total</td>
               ${dayKeys.map(k => {
-                const dayTotal = state.categories.reduce((s,c) => s + (((state.dailyCounts[k]||{})[c.id]||{}).completed || 0), 0);
+                const dayTotal = state.categories.reduce((s,c) => s + countDone((state.dailyCounts[k]||{})[c.id]||{}), 0);
                 return `<td${k===todayK?' class="wk-today"':''} style="font-weight:700;">${dayTotal ? dayTotal : '<span class="wk-zero">·</span>'}</td>`;
               }).join('')}
               <td style="font-weight:700;">${grandCompleted}</td>
@@ -6363,8 +6386,8 @@ function attachHandlers(){
   // Commit on every keystroke instead; `change` still handles the re-render.
   const commitCount = (el) => {
     const attr = el.getAttribute('data-count-field');
-    const field = attr.endsWith('_assigned') ? 'assigned' : 'completed';
-    const catId = attr.replace(/_(assigned|completed)$/, '');
+    const field = attr.match(/_(assigned|completed|onHold|holdDone)$/)[1];
+    const catId = attr.replace(/_(assigned|completed|onHold|holdDone)$/, '');
     const key = todayKey();
     if (!state.dailyCounts[key]) state.dailyCounts[key] = {};
     if (!state.dailyCounts[key][catId]) state.dailyCounts[key][catId] = { assigned:0, completed:0 };
@@ -6374,6 +6397,7 @@ function attachHandlers(){
     // "3 carried over" must never claim more than is actually assigned today,
     // or correcting the assigned figure by hand leaves a nonsense note behind.
     if (rec.carried) rec.carried = Math.min(rec.carried, rec.assigned) || undefined;
+    if (rec.carriedHold) rec.carriedHold = Math.min(rec.carriedHold, rec.onHold || 0) || undefined;
   };
 
   document.querySelectorAll('[data-count-field]').forEach(el => {
