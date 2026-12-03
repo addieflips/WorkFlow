@@ -913,6 +913,8 @@ async function loadState(){
   if (!state.folders) state.folders = [];
   if (!state.categories) state.categories = [];
   state.categories.forEach(c => ensureCategoryDefaults(c));
+  if (!state.dailyCounts) state.dailyCounts = {};
+  migrateHoldCounts();
   if (!state.tasks) state.tasks = [];
   state.tasks.forEach(t => {
     if (!Array.isArray(t.categoryIds)) {
@@ -1521,9 +1523,19 @@ function sortedHomeCards(key){
 }
 
 // A card's day record: assigned, completed (done), onHold (put on hold or in
-// review), holdDone (of those, finished). Work on hold isn't workable, so it
-// comes off what's remaining; once it's finished it counts as done for the day.
-function countRemaining(r){ return Math.max(0, (r.assigned || 0) - (r.completed || 0) - (r.onHold || 0)); }
+// review), holdDone (of those, finished). Putting work on hold moves it OUT of
+// Assigned (the boxes do that as you type), so Assigned is only what you can
+// work now. Finished holds count as done for the day.
+function countRemaining(r){ return Math.max(0, (r.assigned || 0) - (r.completed || 0)); }
+// Records saved before holds moved out of Assigned still include them there.
+function migrateHoldCounts(){
+  Object.values(state.dailyCounts || {}).forEach(day => Object.values(day || {}).forEach(r => {
+    if (r && r.onHold && !r.holdSplit) {
+      r.assigned = Math.max(0, (r.assigned || 0) - r.onHold); r.holdSplit = true;
+      if (r.carried) r.carried = Math.min(r.carried, r.assigned) || undefined;
+    }
+  }));
+}
 function countHoldLeft(r){ return Math.max(0, (r.onHold || 0) - (r.holdDone || 0)); }
 function countDone(r){ return (r.completed || 0) + (r.holdDone || 0); }
 
@@ -1544,16 +1556,14 @@ function carryForwardCounts(key){
       const rec = state.dailyCounts[prev][catId] || {};
       const left = countRemaining(rec);
       // Still on hold stays on hold: it carries into On hold, not Assigned.
-      // On-hold items are also part of Assigned (Remaining = Assigned − Done −
-      // On hold), so they're added to both.
       const held = countHoldLeft(rec);
       if (!left && !held) return;
       const cur = today[catId] = today[catId] || { assigned:0, completed:0 };
       // Don't stomp on numbers already entered for today.
       if (!cur.assigned && !cur.completed && !cur.onHold && !cur.holdDone){
-        cur.assigned = left + held;
-        if (left + held) cur.carried = left + held;
-        if (held) { cur.onHold = held; cur.carriedHold = held; }
+        cur.assigned = left;
+        if (left) cur.carried = left;
+        if (held) { cur.onHold = held; cur.carriedHold = held; cur.holdSplit = true; }
       }
     });
   }
@@ -2598,8 +2608,9 @@ function categoryCard(c, key, tone, due){
   const holdLeft = countHoldLeft(rec);
   // Bar: done (incl. finished holds) in green, still on hold striped, the rest empty.
   const doneN = countDone(rec);
-  const pct = rec.assigned > 0 ? Math.min(100, Math.round((doneN/rec.assigned)*100)) : 0;
-  const holdPct = rec.assigned > 0 ? Math.min(100 - pct, Math.round((holdLeft/rec.assigned)*100)) : 0;
+  const total = (rec.assigned || 0) + (rec.onHold || 0);
+  const pct = total > 0 ? Math.min(100, Math.round((doneN/total)*100)) : 0;
+  const holdPct = total > 0 ? Math.min(100 - pct, Math.round((holdLeft/total)*100)) : 0;
   const catTasks = state.tasks.filter(t => taskCategoryIds(t).includes(c.id));
   const visible = catTasks.filter(t => !t.done);
   const openCount = visible.length;
@@ -2630,7 +2641,7 @@ function categoryCard(c, key, tone, due){
       <div class="count-edit">
         <label class="count-field"><span>Assigned</span><input type="number" min="0" data-count-field="${c.id}_assigned" value="${rec.assigned}" aria-label="Assigned today" /></label>
         <label class="count-field"><span>Done</span><input type="number" min="0" data-count-field="${c.id}_completed" value="${rec.completed}" aria-label="Done today" /></label>
-        <label class="count-field count-hold" title="Being reviewed or on hold. Comes off Remaining."><span>On hold</span><input type="number" min="0" data-count-field="${c.id}_onHold" value="${rec.onHold || 0}" aria-label="On hold today" /></label>
+        <label class="count-field count-hold" title="Being reviewed or on hold. Moves them out of Assigned."><span>On hold</span><input type="number" min="0" data-count-field="${c.id}_onHold" value="${rec.onHold || 0}" aria-label="On hold today" /></label>
         <label class="count-field count-hold" title="On-hold items now finished. Counts as done."><span>Hold done</span><input type="number" min="0" data-count-field="${c.id}_holdDone" value="${rec.holdDone || 0}" aria-label="On hold finished today" /></label>
       </div>
       <div class="dcard-bar"><div class="dcard-bar-fill" style="width:${pct}%;"></div>${holdPct ? `<div class="dcard-bar-hold" style="width:${holdPct}%;"></div>` : ''}</div>
@@ -6393,6 +6404,15 @@ function attachHandlers(){
     if (!state.dailyCounts[key][catId]) state.dailyCounts[key][catId] = { assigned:0, completed:0 };
     const rec = state.dailyCounts[key][catId];
     const val = Math.max(0, parseInt(el.value,10) || 0);
+    if (field === 'onHold') {
+      // Putting work on hold takes it out of Assigned; taking it off hold puts it back.
+      const delta = val - (rec.onHold || 0);
+      if (delta > 0) rec.assigned = Math.max(0, (rec.assigned || 0) - delta);
+      else if (delta < 0) rec.assigned = (rec.assigned || 0) - delta;
+      rec.holdSplit = true;
+      const a = document.querySelector(`[data-count-field="${catId}_assigned"]`);
+      if (a && a !== document.activeElement) a.value = rec.assigned;
+    }
     rec[field] = val;
     // "3 carried over" must never claim more than is actually assigned today,
     // or correcting the assigned figure by hand leaves a nonsense note behind.
