@@ -210,6 +210,9 @@
   .count-edit input{ font-size:12.5px; padding:6px 8px; }
   .dcard-bar{ height:5px; border-radius:3px; background:var(--border); overflow:hidden; margin-bottom:12px; }
   .dcard-bar-fill{ height:100%; background:var(--primary); }
+  .dcard-bar{ display:flex; }
+  .dcard-bar-hold{ height:100%; background:repeating-linear-gradient(45deg, #D9A441 0 4px, #EBC983 4px 8px); }
+  .count-hold{ background:#FDF7EA; }
   .dcard-tasks{ display:flex; flex-direction:column; gap:5px; margin-bottom:10px; }
   .card-task-row{ display:flex; align-items:flex-start; gap:7px; font-size:13px; }
   .card-task-row > input[type=checkbox]{ margin-top:6px; }
@@ -306,7 +309,7 @@
      side. auto-fit collapses to a single column when there isn't room, while the
      roomier panels keep both on one line. */
   .task-editor .row2{ grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:8px; }
-  .task-editor input[type="date"], .task-editor select{ width:100%; box-sizing:border-box; min-width:0; }
+  .task-editor input[type="date"], .task-editor input[type="time"], .task-editor select{ width:100%; box-sizing:border-box; min-width:0; }
   .task-editor > button{ width:100%; margin-top:2px; }
   .src-pill{ font-size:10.5px; font-weight:600; color:var(--accent); background:var(--accent-soft); border-radius:999px; padding:1px 7px; }
   .kb-content{ white-space:pre-wrap; font-size:13.5px; line-height:1.6; }
@@ -467,7 +470,8 @@
   .qa-title{ font-size:16px; font-weight:700; }
   .qa-label{ display:block; font-size:11.5px; font-weight:600; color:var(--muted); margin:8px 0 3px; }
   .qa-req{ color:var(--overdue); }
-  .qa-grid{ display:grid; grid-template-columns:1.4fr 1fr 0.9fr; gap:8px; }
+  .qa-grid{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .qa-opt{ font-weight:400; color:var(--muted); font-size:11px; }
   .qa-dialog input, .qa-dialog select, .qa-dialog textarea{ font-size:13px; padding:7px 9px; }
   .qa-error{ margin-top:8px; font-size:12.5px; color:var(--overdue); background:var(--overdue-soft); border-radius:8px; padding:7px 10px; }
   .qa-actions{ display:flex; align-items:center; justify-content:flex-end; gap:8px; margin-top:12px; }
@@ -702,7 +706,7 @@ const DEFAULT_STATE = {
   deadlineRules: [],      // custom rules you add
   committeeMeetings: {},  // { 'YYYY-MM': { first:'YYYY-MM-DD', second:'YYYY-MM-DD' } }
   teamGoal: null,    // { text, notes, target, progress, done, duration, startDate, endDate, repeat }
-  dailyCounts: {},   // { 'YYYY-MM-DD': { [categoryId]: { assigned, completed, carried } } }
+  dailyCounts: {},   // { 'YYYY-MM-DD': { [categoryId]: { assigned, completed, onHold, holdDone, carried, carriedHold } } }
   countsCarriedFor: null,  // last day unfinished counts were rolled forward into
   ctCardLinks: {},   // contact tracking type -> the card whose steps to show
   tasks: [],         // { id, text, done, createdDate, completedDate }
@@ -1154,10 +1158,20 @@ function render(){
   `;
   reminderTitleFlash();
   document.querySelectorAll('[data-reminder-ok]').forEach(el => el.onclick = () => { reminderPopups.splice(Number(el.getAttribute('data-reminder-ok')), 1); render(); });
+  document.querySelectorAll('[data-reminder-complete]').forEach(el => el.onclick = () => {
+    const [p] = reminderPopups.splice(Number(el.getAttribute('data-reminder-complete')), 1);
+    const t = p && state.tasks.find(x => x.id === p.taskId);
+    if (t && !t.done) { t.done = true; t.completedDate = todayKey(); saveState(); showToast('Done \u00b7 filed behind the card'); }
+    render();
+  });
   document.querySelectorAll('[data-reminder-snooze]').forEach(el => el.onclick = () => {
     const [p] = reminderPopups.splice(Number(el.getAttribute('data-reminder-snooze')), 1);
     render();
-    if (p) setTimeout(() => { reminderPopups.push(p); render(); }, 10 * 60 * 1000);
+    if (p) setTimeout(() => {
+      const t = p.taskId && state.tasks.find(x => x.id === p.taskId);
+      if (p.taskId && (!t || t.done)) return;   // finished meanwhile: no need to nag
+      reminderPopups.push(p); render();
+    }, 10 * 60 * 1000);
   });
   const undoBtn = document.querySelector('[data-toast-undo]');
   if (undoBtn) undoBtn.onclick = () => { const fn = toastUndo; toast = ''; toastUndo = null; toastSeq++; if (fn) fn(); };
@@ -1169,7 +1183,7 @@ function render(){
     const k = el.getAttribute('data-qa-field');
     el.oninput = () => { if (quickAdd) quickAdd[k] = el.value; };
     if (k === 'card') el.onchange = () => { if (quickAdd) { quickAdd.card = el.value; render(); } };
-    if (k === 'text' || k === 'due') el.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submitQuickAdd(); } };
+    if (k === 'text' || k === 'due' || k === 'time') el.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submitQuickAdd(); } };
   });
   const qaSave = document.querySelector('[data-qa-save]');
   if (qaSave) qaSave.onclick = () => submitQuickAdd();
@@ -1487,7 +1501,7 @@ function cardPriority(catId, key){
 
   if (catId !== null) {
     const rec = (state.dailyCounts[key] && state.dailyCounts[key][catId]) || { assigned:0, completed:0 };
-    if (Math.max(0, rec.assigned - rec.completed) > 0) return { rank: 1, due: null, tone: 'green' };
+    if (countRemaining(rec) > 0) return { rank: 1, due: null, tone: 'green' };
   }
   return { rank: 2, due: null, tone: '' };
 }
@@ -1506,6 +1520,13 @@ function sortedHomeCards(key){
     });
 }
 
+// A card's day record: assigned, completed (done), onHold (put on hold or in
+// review), holdDone (of those, finished). Work on hold isn't workable, so it
+// comes off what's remaining; once it's finished it counts as done for the day.
+function countRemaining(r){ return Math.max(0, (r.assigned || 0) - (r.completed || 0) - (r.onHold || 0)); }
+function countHoldLeft(r){ return Math.max(0, (r.onHold || 0) - (r.holdDone || 0)); }
+function countDone(r){ return (r.completed || 0) + (r.holdDone || 0); }
+
 // Counts used to reset to zero every midnight, so anything assigned and not
 // finished simply vanished. Whatever was still outstanding on the last day you
 // used the app gets rolled into today's assigned instead. Runs once per day —
@@ -1521,13 +1542,18 @@ function carryForwardCounts(key){
     const today = state.dailyCounts[key] = state.dailyCounts[key] || {};
     Object.keys(state.dailyCounts[prev]).forEach(catId => {
       const rec = state.dailyCounts[prev][catId] || {};
-      const left = Math.max(0, (rec.assigned||0) - (rec.completed||0));
-      if (!left) return;
+      const left = countRemaining(rec);
+      // Still on hold stays on hold: it carries into On hold, not Assigned.
+      // On-hold items are also part of Assigned (Remaining = Assigned − Done −
+      // On hold), so they're added to both.
+      const held = countHoldLeft(rec);
+      if (!left && !held) return;
       const cur = today[catId] = today[catId] || { assigned:0, completed:0 };
       // Don't stomp on numbers already entered for today.
-      if (cur.assigned === 0 && cur.completed === 0){
-        cur.assigned = left;
-        cur.carried = left;
+      if (!cur.assigned && !cur.completed && !cur.onHold && !cur.holdDone){
+        cur.assigned = left + held;
+        if (left + held) cur.carried = left + held;
+        if (held) { cur.onHold = held; cur.carriedHold = held; }
       }
     });
   }
@@ -1671,17 +1697,18 @@ function workspaceHeader(title, sub){
 //   Completed   = today's "done" counts, plus tasks ticked off today
 function summaryMetrics(key){
   const counts = state.dailyCounts[key] || {};
-  let remaining = 0, doneCount = 0;
+  let remaining = 0, doneCount = 0, onHold = 0;
   state.categories.forEach(c => {
     const r = counts[c.id];
     if (!r) return;
-    remaining += Math.max(0, (r.assigned || 0) - (r.completed || 0));
-    doneCount += r.completed || 0;
+    remaining += countRemaining(r);
+    doneCount += countDone(r);
+    onHold += countHoldLeft(r);
   });
   const open = state.tasks.filter(t => !t.done);
   const soonEnd = keyFromDate(new Date(dateFromKey(key).getTime() + 3 * 86400000));
   return {
-    remaining, open: open.length,
+    remaining, onHold, open: open.length,
     overdue: open.filter(t => t.dueDate && t.dueDate < key),
     dueSoon: open.filter(t => t.dueDate && t.dueDate >= key && t.dueDate <= soonEnd),
     dueToday: open.filter(t => t.dueDate === key).length,
@@ -1699,7 +1726,7 @@ function summaryRow(key){
     </button>`;
   return `
     <div class="summary-row">
-      ${tile('open', 'Total remaining', m.remaining, `${m.open} open task${m.open === 1 ? '' : 's'}`, '')}
+      ${tile('open', 'Total remaining', m.remaining, `${m.open} open task${m.open === 1 ? '' : 's'}${m.onHold ? ` · ${m.onHold} on hold` : ''}`, '')}
       ${tile('overdue', 'Overdue', m.overdue.length, m.overdue.length ? `oldest ${oldest} day${oldest === 1 ? '' : 's'}` : 'nothing late', m.overdue.length ? 'is-overdue' : '')}
       ${tile('soon', 'Due soon', m.dueSoon.length, `${m.dueToday} today · next 3 days`, m.dueSoon.length ? 'is-soon' : '')}
       ${tile('done', 'Completed today', m.doneCount, `${m.tasksDone} task${m.tasksDone === 1 ? '' : 's'} checked off`, m.doneCount || m.tasksDone ? 'is-ok' : '')}
@@ -1722,7 +1749,7 @@ function homeCardsArea(key){
 // (reminders, calendar) can't wipe what's been typed.
 let quickAdd = null;   // { text, card, due, priority, notes, error, saving, task }
 function openQuickAdd(cardId){
-  quickAdd = { text: '', card: cardId || (view === 'card' && cardDetailId) || '__general', due: '', priority: 'normal', notes: '', error: '', saving: false, task: null };
+  quickAdd = { text: '', card: cardId || (view === 'card' && cardDetailId) || '__general', due: '', time: '', priority: 'normal', notes: '', error: '', saving: false, task: null };
   render();
   const f = document.getElementById('qa-text'); if (f) f.focus();
 }
@@ -1750,6 +1777,10 @@ function quickAddHtml(){
           <div>
             <label class="qa-label" for="qa-due">Due date</label>
             <input id="qa-due" type="date" data-qa-field="due" value="${escapeAttr(q.due)}" ${q.card === '__daily' || q.task ? 'disabled' : ''} />
+          </div>
+          <div>
+            <label class="qa-label" for="qa-time">Time <span class="qa-opt">optional</span></label>
+            <input id="qa-time" type="time" data-qa-field="time" value="${escapeAttr(q.time)}" title="Pick a time to get a reminder pop-up then. No date = today." ${q.card === '__daily' || q.task ? 'disabled' : ''} />
           </div>
           <div>
             <label class="qa-label" for="qa-priority">Priority</label>
@@ -1785,7 +1816,9 @@ async function submitQuickAdd(){
     await saveState();
     label = 'Daily task';
   } else {
-    const r = createTask({ text, cardId: q.card, dueDate: q.due || null, priority: q.priority, notes: q.notes.trim() });
+    // A time with no date means today.
+    const dueDate = q.due || (q.time ? todayKey() : null);
+    const r = createTask({ text, cardId: q.card, dueDate, dueTime: dueDate ? q.time : '', priority: q.priority, notes: q.notes.trim() });
     q.task = r.task;
     await r.saved;
     label = 'Task';
@@ -1809,8 +1842,11 @@ function createTask(f){
   };
   if (f.priority && f.priority !== 'normal') t.priority = f.priority;
   if (f.notes) t.notes = f.notes;
+  if (t.dueDate && f.dueTime) t.dueTime = f.dueTime;   // 'HH:MM': pops up a reminder then
   state.tasks.push(t);
-  return { task: t, saved: saveState() };
+  const saved = saveState();
+  if (t.dueTime) setTimeout(checkReminders, 0);
+  return { task: t, saved };
 }
 
 // Shows a task on the board: opens any group hiding it, opens its details,
@@ -2265,19 +2301,45 @@ function checkReminders(){
     try { if (window.Notification && Notification.permission === 'granted') new Notification('Reminder', { body: r.text, tag: 'reminder-' + r.id, requireInteraction: true }); } catch(e){}
     render();
   });
+  checkTaskTimes(now);
+}
+// A task with a due time pops up once that time arrives (or as soon as the page
+// is opened, if it arrived while the site was closed). t.remindedFor records the
+// date+time it already fired for, saved with the task so a reload or another
+// device doesn't repeat it; changing the date or time arms it again.
+function checkTaskTimes(now){
+  const nowKey = todayKey() + ' ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+  let changed = false;
+  state.tasks.forEach(t => {
+    if (t.done || !t.dueDate || !t.dueTime) return;
+    const at = t.dueDate + ' ' + t.dueTime;
+    if (at > nowKey || t.remindedFor === at) return;
+    const key = 'task-reminder:' + t.id;
+    let seen = null;
+    try { seen = localStorage.getItem(key); } catch(e){}
+    t.remindedFor = at; changed = true;
+    if (seen === at || reminderPopups.some(p => p.taskId === t.id)) return;
+    try { localStorage.setItem(key, at); } catch(e){}
+    reminderPopups.push({ id: 'task:' + t.id, taskId: t.id, text: t.text, slot: at });
+    try { if (window.Notification && Notification.permission === 'granted') new Notification('Task due', { body: t.text, tag: 'task-' + t.id, requireInteraction: true }); } catch(e){}
+  });
+  if (changed) { saveState(); render(); }
 }
 setInterval(checkReminders, 20000);
 // Covers the whole page until it's answered.
 function reminderPopupHtml(){
   if (!reminderPopups.length) return '';
   const p = reminderPopups[0];
+  const task = p.taskId ? state.tasks.find(t => t.id === p.taskId) : null;
   return `<div class="reminder-pop" role="alertdialog" aria-modal="true">
     <div class="reminder-pop-item">
       <div style="font-size:44px; line-height:1;">🔔</div>
-      <div style="font-size:13px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:#B5520E; margin-top:10px;">Reminder · ${new Date().toLocaleTimeString([], { hour:'numeric', minute:'2-digit' })}</div>
-      <div style="font-size:28px; font-weight:700; margin:8px 0 22px; line-height:1.2;">${escapeHtml(p.text)}</div>
+      <div style="font-size:13px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:#B5520E; margin-top:10px;">${task ? 'Task due · ' + escapeHtml(fmtTime(task.dueTime) || '') : 'Reminder · ' + new Date().toLocaleTimeString([], { hour:'numeric', minute:'2-digit' })}</div>
+      <div style="font-size:28px; font-weight:700; margin:8px 0 ${task ? '6px' : '22px'}; line-height:1.2;">${escapeHtml(task ? task.text : p.text)}</div>
+      ${task ? `<div class="subtle" style="font-size:13.5px; margin-bottom:20px;">${escapeHtml(taskCardNames(task))}</div>` : ''}
       <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
-        <button data-reminder-ok="0" class="btn btn-primary" style="padding:12px 26px; font-size:16px;">Done</button>
+        ${task && !task.done ? `<button data-reminder-complete="0" class="btn btn-primary" style="padding:12px 22px; font-size:16px;">Mark task done</button>` : ''}
+        <button data-reminder-ok="0" class="btn ${task && !task.done ? 'btn-ghost' : 'btn-primary'}" style="padding:12px 26px; font-size:16px;">${task ? 'Dismiss' : 'Done'}</button>
         <button data-reminder-snooze="0" class="btn btn-ghost" style="padding:12px 18px; font-size:15px;">Remind me in 10 min</button>
       </div>
       ${reminderPopups.length > 1 ? `<div class="subtle" style="margin-top:12px; font-size:13px;">${reminderPopups.length - 1} more after this</div>` : ''}
@@ -2334,11 +2396,23 @@ function taskCardNames(t){
   return names.length ? names.join(', ') : 'General';
 }
 function daysBetween(a, b){ return Math.round((toMsDay(b) - toMsDay(a)) / 86400000); }
+// '14:30' -> '2:30 PM' in the viewer's own clock format.
+function fmtTime(hhmm){
+  if (!hhmm) return '';
+  const [h, m] = hhmm.split(':').map(Number);
+  const d = new Date(); d.setHours(h, m, 0, 0);
+  return d.toLocaleTimeString([], { hour:'numeric', minute:'2-digit' });
+}
+// A time needs a date; with no date it means today.
+function setTaskTime(t, v){
+  if (v) { t.dueTime = v; if (!t.dueDate) t.dueDate = todayKey(); }
+  else delete t.dueTime;
+}
 function dueText(t){
   if (!t.dueDate) return '';
   const d = daysBetween(t.dueDate, todayKey());
   if (d > 0) return d === 1 ? '1 day overdue' : d + ' days overdue';
-  if (d === 0) return 'Due today';
+  if (d === 0) return t.dueTime ? 'Due today ' + fmtTime(t.dueTime) : 'Due today';
   return 'Due ' + dateFromKey(t.dueDate).toLocaleDateString(undefined, { month:'short', day:'numeric' });
 }
 function dueTodayPanel(){
@@ -2366,6 +2440,10 @@ function taskEditorPanel(t){
         <div>
           <label class="hint" style="display:block; margin-bottom:2px;">Due date</label>
           <input type="date" data-task-due="${t.id}" value="${escapeAttr(t.dueDate || '')}" style="font-size:12.5px; padding:5px 7px;" />
+        </div>
+        <div>
+          <label class="hint" style="display:block; margin-bottom:2px;">Time <span class="qa-opt">optional · reminds you</span></label>
+          <input type="time" data-task-time="${t.id}" value="${escapeAttr(t.dueTime || '')}" style="font-size:12.5px; padding:5px 7px;" />
         </div>
         <div>
           <label class="hint" style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:2px;">
@@ -2484,8 +2562,9 @@ function dueBadge(t){
   if (!t.dueDate || t.done) return '';
   const k = todayKey();
   if (t.dueDate < k) return ` <span class="due-pill due-late">overdue</span>`;
-  if (t.dueDate === k) return ` <span class="due-pill due-now">today</span>`;
-  return ` <span class="due-pill">${escapeHtml(dateFromKey(t.dueDate).toLocaleDateString(undefined,{month:'short',day:'numeric'}))}</span>`;
+  const at = t.dueTime ? ' ' + fmtTime(t.dueTime) : '';
+  if (t.dueDate === k) return ` <span class="due-pill due-now">today${escapeHtml(at)}</span>`;
+  return ` <span class="due-pill">${escapeHtml(dateFromKey(t.dueDate).toLocaleDateString(undefined,{month:'short',day:'numeric'}) + at)}</span>`;
 }
 
 function generalCard(key, tone, due){
@@ -2515,8 +2594,12 @@ function generalCard(key, tone, due){
 function categoryCard(c, key, tone, due){
   ensureCategoryDefaults(c);
   const rec = (state.dailyCounts[key] && state.dailyCounts[key][c.id]) || { assigned:0, completed:0 };
-  const remaining = Math.max(0, rec.assigned - rec.completed);
-  const pct = rec.assigned > 0 ? Math.min(100, Math.round((rec.completed/rec.assigned)*100)) : 0;
+  const remaining = countRemaining(rec);
+  const holdLeft = countHoldLeft(rec);
+  // Bar: done (incl. finished holds) in green, still on hold striped, the rest empty.
+  const doneN = countDone(rec);
+  const pct = rec.assigned > 0 ? Math.min(100, Math.round((doneN/rec.assigned)*100)) : 0;
+  const holdPct = rec.assigned > 0 ? Math.min(100 - pct, Math.round((holdLeft/rec.assigned)*100)) : 0;
   const catTasks = state.tasks.filter(t => taskCategoryIds(t).includes(c.id));
   const visible = catTasks.filter(t => !t.done);
   const openCount = visible.length;
@@ -2543,12 +2626,14 @@ function categoryCard(c, key, tone, due){
       </div>
       ${statHtml}
       ${asideNote}
-      <p class="hint" style="margin:2px 0 8px;">${rec.assigned} assigned · ${rec.completed} done${rec.carried ? ` · ${rec.carried} carried over` : ''}</p>
+      <p class="hint" style="margin:2px 0 8px;">${rec.assigned} assigned · ${doneN} done${holdLeft ? ` · ${holdLeft} on hold` : ''}${rec.carried ? ` · ${rec.carried} carried over` : ''}</p>
       <div class="count-edit">
         <label class="count-field"><span>Assigned</span><input type="number" min="0" data-count-field="${c.id}_assigned" value="${rec.assigned}" aria-label="Assigned today" /></label>
         <label class="count-field"><span>Done</span><input type="number" min="0" data-count-field="${c.id}_completed" value="${rec.completed}" aria-label="Done today" /></label>
+        <label class="count-field count-hold" title="Being reviewed or on hold. Comes off Remaining."><span>On hold</span><input type="number" min="0" data-count-field="${c.id}_onHold" value="${rec.onHold || 0}" aria-label="On hold today" /></label>
+        <label class="count-field count-hold" title="On-hold items now finished. Counts as done."><span>Hold done</span><input type="number" min="0" data-count-field="${c.id}_holdDone" value="${rec.holdDone || 0}" aria-label="On hold finished today" /></label>
       </div>
-      <div class="dcard-bar"><div class="dcard-bar-fill" style="width:${pct}%;"></div></div>
+      <div class="dcard-bar"><div class="dcard-bar-fill" style="width:${pct}%;"></div>${holdPct ? `<div class="dcard-bar-hold" style="width:${holdPct}%;"></div>` : ''}</div>
       <div class="dcard-tasks">
         ${visible.length ? cardTaskRows(visible, c.id) : `<p class="card-empty">No open tasks</p>`}
       </div>
@@ -2927,11 +3012,12 @@ function viewDashboard(){
       const stored = state.dailyCounts[k] && state.dailyCounts[k][c.id];
       const rec = stored || { assigned:0, completed:0 };
       assigned += Math.max(0, rec.assigned - (rec.carried || 0));
-      completed += rec.completed;
+      completed += countDone(rec);
       if (stored) last = stored;
       return rec;
     });
-    const remaining = last ? Math.max(0, last.assigned - last.completed) : 0;
+    // Left includes anything still on hold: it's not finished yet.
+    const remaining = last ? countRemaining(last) + countHoldLeft(last) : 0;
 
     return { cat: c, assigned, completed, remaining, perDay };
   });
@@ -2981,7 +3067,7 @@ function viewDashboard(){
             ${rows.map(r => `
               <tr>
                 <td style="text-align:left; font-weight:600;">${escapeHtml(r.cat.label)}</td>
-                ${r.perDay.map((rec,i) => `<td${dayKeys[i]===todayK?' class="wk-today"':''}>${rec.completed ? rec.completed : '<span class="wk-zero">·</span>'}</td>`).join('')}
+                ${r.perDay.map((rec,i) => `<td${dayKeys[i]===todayK?' class="wk-today"':''}>${countDone(rec) ? countDone(rec) : '<span class="wk-zero">·</span>'}</td>`).join('')}
                 <td style="font-weight:700;">${r.completed}</td>
                 <td class="${r.remaining>0?'wk-left':''}">${r.remaining}</td>
               </tr>
@@ -2991,7 +3077,7 @@ function viewDashboard(){
             <tr>
               <td style="text-align:left; font-weight:700;">Total</td>
               ${dayKeys.map(k => {
-                const dayTotal = state.categories.reduce((s,c) => s + (((state.dailyCounts[k]||{})[c.id]||{}).completed || 0), 0);
+                const dayTotal = state.categories.reduce((s,c) => s + countDone((state.dailyCounts[k]||{})[c.id]||{}), 0);
                 return `<td${k===todayK?' class="wk-today"':''} style="font-weight:700;">${dayTotal ? dayTotal : '<span class="wk-zero">·</span>'}</td>`;
               }).join('')}
               <td style="font-weight:700;">${grandCompleted}</td>
@@ -6300,8 +6386,8 @@ function attachHandlers(){
   // Commit on every keystroke instead; `change` still handles the re-render.
   const commitCount = (el) => {
     const attr = el.getAttribute('data-count-field');
-    const field = attr.endsWith('_assigned') ? 'assigned' : 'completed';
-    const catId = attr.replace(/_(assigned|completed)$/, '');
+    const field = attr.match(/_(assigned|completed|onHold|holdDone)$/)[1];
+    const catId = attr.replace(/_(assigned|completed|onHold|holdDone)$/, '');
     const key = todayKey();
     if (!state.dailyCounts[key]) state.dailyCounts[key] = {};
     if (!state.dailyCounts[key][catId]) state.dailyCounts[key][catId] = { assigned:0, completed:0 };
@@ -6311,6 +6397,7 @@ function attachHandlers(){
     // "3 carried over" must never claim more than is actually assigned today,
     // or correcting the assigned figure by hand leaves a nonsense note behind.
     if (rec.carried) rec.carried = Math.min(rec.carried, rec.assigned) || undefined;
+    if (rec.carriedHold) rec.carriedHold = Math.min(rec.carriedHold, rec.onHold || 0) || undefined;
   };
 
   document.querySelectorAll('[data-count-field]').forEach(el => {
@@ -6409,10 +6496,13 @@ function attachHandlers(){
     const panel = btn.closest('.task-editor');
     if (panel) {
       const dueEl = panel.querySelector('[data-task-due]');
+      const timeEl = panel.querySelector('[data-task-time]');
       const waitEl = panel.querySelector('[data-task-waiting]');
       const t = state.tasks.find(x => x.id === editingTaskId);
       if (t) {
         if (dueEl) t.dueDate = dueEl.value || null;
+        if (timeEl) setTaskTime(t, timeEl.value);
+        else if (!t.dueDate) delete t.dueTime;
         if (waitEl) t.waitingOn = waitEl.value;
       }
     }
@@ -6440,8 +6530,16 @@ function attachHandlers(){
     const t = state.tasks.find(x => x.id === el.getAttribute('data-task-due'));
     if (!t) return;
     t.dueDate = el.value || null;
-    saveState();
+    if (!t.dueDate) delete t.dueTime;
+    saveState(); checkReminders();
     if (el.classList.contains('wait-date')) render();   // refresh the follow-up status beside it
+  });
+
+  document.querySelectorAll('[data-task-time]').forEach(el => el.onchange = () => {
+    const t = state.tasks.find(x => x.id === el.getAttribute('data-task-time'));
+    if (!t) return;
+    setTaskTime(t, el.value);
+    saveState(); checkReminders();
   });
 
   document.querySelectorAll('[data-manage-waiting]').forEach(el => el.onclick = (e) => {
