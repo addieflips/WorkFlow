@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 7';
+const BUILD_ID = '2026-12-04 · 8';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7130,8 +7130,19 @@ function atMatchNames(text, people){
   names.forEach(n => {
     const k = atNameKey(n);
     let hit = people.filter(p => atNameKey(p.name) === k);
-    if (!hit.length) hit = people.filter(p => atNameKey(p.name).split(' ')[0] === k.split(' ')[0]);
-    if (hit.length > 1) hit = hit.filter(p => atNameKey(p.name).startsWith(k));
+    if (!hit.length) {
+      // Same first name, and the last names don't disagree: "Kasumi" = "Kasumi Tanaka",
+      // but "Angela S." is never "Angela A.", and "Carla M." is never just "Carla".
+      const [first, ...more] = k.split(' ');
+      const last = more.join(' ');
+      hit = people.filter(p => {
+        const [pf, ...pm] = atNameKey(p.name).split(' ');
+        const plast = pm.join(' ');
+        if (pf !== first) return false;
+        if (!last || !plast) return !(last && last.length <= 2);
+        return last[0] === plast[0] && (last.startsWith(plast) || plast.startsWith(last));
+      });
+    }
     if (hit.length === 1) ids.add(hit[0].id); else unknown.push(n);
   });
   return { ids: [...ids], unknown };
@@ -7368,7 +7379,7 @@ function viewAtSplit(){
     ${atOpen.team ? `
       <div class="card" style="margin-bottom:16px;">
         <label class="section">Team and priorities</label>
-        <div class="hint" style="margin:0 0 10px;">The list order is the rotation: the split starts with the person after <b>Last assigned</b>, and when it doesn't divide evenly the people at the start get one extra. Use the arrows, or paste the order below. List markets in order, separated by commas: 1st, 2nd, 3rd. A region such as <b>Latin America</b> or <b>Europe</b> covers every country in it (see Regions). Once their list runs out, people get whatever is left, unless <b>Only these</b> is ticked: then they get nothing more.</div>
+        <div class="hint" style="margin:0 0 10px;">The list order is the rotation: the split starts with the person after <b>Last assigned</b>, and when it doesn't divide evenly the people at the start get one extra. Use the arrows, or paste the order in the Rotation box. List markets in order, separated by commas: 1st, 2nd, 3rd. A region such as <b>Latin America</b> or <b>Europe</b> covers every country in it (see Regions). Once their list runs out, people get whatever is left, unless <b>Only these</b> is ticked: then they get nothing more.</div>
         <div class="orph-table-wrap"><table class="orph-table">
           <thead><tr><th></th><th>Name</th><th>Priorities, in order</th><th>Only these</th><th></th></tr></thead>
           <tbody>${a.people.map((p, pi) => {
@@ -7386,12 +7397,6 @@ function viewAtSplit(){
           <input id="at-new-person" value="${escapeAttr(atNewPerson)}" placeholder="New person's name" style="width:220px; padding:6px 10px; font-size:13px;" />
           <button data-at-padd class="btn btn-primary" style="padding:6px 12px; font-size:13px;">${icon('plus',13)} Add</button>
         </div>
-        <details style="margin-top:12px;"${atOrderMsg ? ' open' : ''}>
-          <summary class="subtle" style="cursor:pointer; font-size:13px;">Paste the rotation order</summary>
-          <textarea id="at-order-paste" rows="5" placeholder="One name per line, in order" style="width:100%; font-size:13px; margin-top:6px;">${escapeHtml(atOrderPaste)}</textarea>
-          <button data-at-order-load class="btn btn-primary" style="margin-top:6px; padding:6px 12px; font-size:13px;">Put the team in this order</button>
-          ${atOrderMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOrderMsg)}</div>` : ''}
-        </details>
       </div>` : ''}
 
     ${atOpen.rules ? `
@@ -7441,6 +7446,11 @@ function viewAtSplit(){
           ${a.people.map(p => `<option value="${p.id}" ${p.id === a.lastAssigned ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
         </select>
         <span class="subtle">Starts with <b>${escapeHtml((rotation.find(p => !absent.has(p.id) && !p.only) || {}).name || '—')}</b></span>
+      </div>
+      <div style="margin-top:12px;">
+        <textarea id="at-order-paste" rows="4" placeholder="Paste the rotation order here, one name per line. You can add a last line like: Last assigned Ruth" style="width:100%; font-size:13px;">${escapeHtml(atOrderPaste)}</textarea>
+        <button data-at-order-load class="btn btn-primary" style="margin-top:6px; padding:6px 12px; font-size:13px;">Put the team in this order</button>
+        ${atOrderMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOrderMsg)}</div>` : ''}
       </div>
       ${rows.length && lastId && lastId !== a.lastAssigned ? `
         <div class="orph-ok" style="margin-top:10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
@@ -7620,17 +7630,35 @@ function attachAtSplitHandlers(){
   if (orderPaste) orderPaste.oninput = () => { atOrderPaste = orderPaste.value; };
   const orderLoad = document.querySelector('[data-at-order-load]');
   if (orderLoad) orderLoad.onclick = () => {
-    const lines = String(atOrderPaste).split(/[\n,;\t]/).map(x => x.trim()).filter(Boolean);
-    if (!lines.length) { showToast('Paste the names first'); return; }
-    const picked = [], unknown = [];
-    lines.forEach(n => { const m = atMatchNames(n, a.people).ids[0]; if (m && !picked.includes(m)) picked.push(m); else if (!m) unknown.push(n); });
+    let lines = String(atOrderPaste).split(/[\n,;\t]/).map(x => x.trim()).filter(Boolean);
+    // "Last assigned Ruth" (or "Last assigned: Ruth") sets the last assigned person.
+    let lastName = '';
+    lines = lines.filter(l => { const m = l.match(/^last\s*assigned\s*[:\-]?\s*(.*)$/i); if (m) { lastName = m[1].trim(); return false; } return true; });
+    if (!lines.length && !lastName) { showToast('Paste the names first'); return; }
+    const picked = [], added = [], unsure = [];
+    lines.forEach(n => {
+      let id = atMatchNames(n, a.people).ids[0];
+      // A bare first name shared by two people ("Carla" with Carla P. and Carla M.) needs the initial.
+      const first = atNameKey(n).split(' ')[0];
+      if (!id && !atNameKey(n).includes(' ') && a.people.some(p => atNameKey(p.name).split(' ')[0] === first)) { unsure.push(n); return; }
+      // Anyone not on the team yet is added, so the whole order goes in at once.
+      if (!id) { const p = { id: atId(), name: n.replace(/\s+/g, ' '), priorities: [], only: false }; a.people.push(p); id = p.id; added.push(p.name); }
+      if (!picked.includes(id)) picked.push(id);
+    });
     const rest = a.people.filter(p => !picked.includes(p.id));
-    a.people = [...picked.map(person), ...rest];
-    atOrderMsg = [unknown.length ? 'Not on the team (add them first): ' + unknown.join(', ') : '',
-                  rest.length ? 'Not in your list, so kept at the end: ' + rest.map(p => p.name).join(', ') : ''].filter(Boolean).join('. ');
-    if (!unknown.length) atOrderPaste = '';
+    if (picked.length) a.people = [...picked.map(person), ...rest];
+    let lastMsg = '';
+    if (lastName) {
+      const id = atMatchNames(lastName, a.people).ids[0];
+      if (id) a.lastAssigned = id; else lastMsg = 'Last assigned "' + lastName + '" is not on the team';
+    }
+    atOrderMsg = [unsure.length ? 'More than one person has this first name, so add the initial (for example Carla P.) and paste again: ' + unsure.join(', ') : '',
+                  added.length ? 'Added to the team (set their priorities under Team & priorities): ' + added.join(', ') : '',
+                  picked.length && rest.length ? 'Not in your list, so kept at the end: ' + rest.map(p => p.name).join(', ') : '',
+                  lastMsg].filter(Boolean).join('. ');
+    atOrderPaste = unsure.length ? String(atOrderPaste) : '';
     save();
-    showToast('Team order updated');
+    showToast('Team order updated' + (lastName && !lastMsg ? ', last assigned set' : ''));
   };
 
   const outPaste = document.getElementById('at-out-paste');
