@@ -7224,8 +7224,10 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides){
   rules.forEach(rule => {
     const m = key(rule.market);
     if (!m) return;
-    const owners = (rule.owners || []).map(n => byName.get(key(n))).filter(Boolean);
-    const backups = (rule.backups || []).map(n => byName.get(key(n))).filter(Boolean);
+    // "Carla P." in a rule also finds "Carla" on the team, as long as nobody is named "Carla P." exactly.
+    const find = n => byName.get(key(n)) || present.find(p => key(n).startsWith(key(p.name) + ' '));
+    const owners = (rule.owners || []).map(find).filter(Boolean);
+    const backups = (rule.backups || []).map(find).filter(Boolean);
     const takers = owners.length ? owners : backups;
     if (!takers.length) return;
     const why = owners.length ? rule.market + ' rule' : rule.market + ' rule (backup)';
@@ -7321,7 +7323,7 @@ function viewAtSplit(){
     rows.forEach((r, i) => { if (assign[i] && assign[i].personId === pid) m.set(r.market || 'No country', (m.get(r.market || 'No country') || 0) + 1); });
     return [...m.entries()].sort((x, y) => y[1] - x[1]);
   };
-  const ruleNameCheck = names => names.filter(n => !a.people.some(p => atNameKey(p.name) === atNameKey(n)));
+  const ruleNameCheck = names => names.filter(n => !a.people.some(p => atNameKey(p.name) === atNameKey(n) || atNameKey(n).startsWith(atNameKey(p.name) + ' ')));
 
   return `
     <div class="page-header">
