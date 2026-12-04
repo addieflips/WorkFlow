@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 9';
+const BUILD_ID = '2026-12-04 · 10';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7170,10 +7170,25 @@ function atData(){
   return a;
 }
 
+// Short codes sheets use that the shared country table doesn't know.
+const AT_CODE_ALIASES = { jp:'Japan', jap:'Japan', jpn:'Japan', br:'Brazil', it:'Italy', es:'Spain', ru:'Russia', mx:'Mexico', cl:'Chile', de:'Germany', fr:'France', gb:'United Kingdom', kr:'South Korea', tw:'Taiwan' };
+function atKnownMarket(raw){
+  const n = orphanNorm(raw);
+  if (!n) return '';
+  if (AT_CODE_ALIASES[n]) return AT_CODE_ALIASES[n];
+  const region = atRegionFor(raw);
+  if (region) return region.name;
+  const hit = orphanCountryTable().byName.get(n);
+  if (hit && hit.match !== 'CHECK COUNTRY') return hit.match;
+  if (atData().regions.some(r => r.countries.some(c => orphanNorm(c) === n))) return String(raw).trim();
+  return '';
+}
 // A country as the rest of the app names it ("BRA" -> "Brazil"), or a region name.
 function atMarket(raw){
   const t = String(raw || '').trim();
   if (!t) return '';
+  const known = atKnownMarket(t);
+  if (known) return known;
   const region = atRegionFor(t);
   if (region) return region.name;
   const hit = orphanCountryTable().byName.get(orphanNorm(t));
@@ -7189,6 +7204,7 @@ function atRegionFor(text){
 function atIsCountryCell(cell){
   const n = orphanNorm(cell);
   if (!n) return false;
+  if (AT_CODE_ALIASES[n]) return true;
   if (atRegionFor(cell)) return true;
   const hit = orphanCountryTable().byName.get(n);
   if (hit && hit.match !== 'CHECK COUNTRY') return true;
@@ -7485,7 +7501,7 @@ function viewAtSplit(){
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <span style="font-size:13.5px;"><b>${rows.length}</b> loaded:</span>
-            ${[...byMarket.entries()].sort((x, y) => y[1] - x[1]).map(([m, n]) => `<span class="orph-pill${m === 'No country' ? ' orph-pill-bad' : ''}">${escapeHtml(m)} · ${n}</span>`).join('')}
+            ${[...byMarket.entries()].sort((x, y) => y[1] - x[1]).map(([m, n]) => { const bad = m === 'No country' || !atKnownMarket(m); return `<span class="orph-pill${bad ? ' orph-pill-bad' : ''}"${bad ? ' title="Not a known country or region, so only people with no match left can take these. Add the code to a region under Regions."' : ''}>${escapeHtml(m)}${bad && m !== 'No country' ? ' (unknown)' : ''} · ${n}</span>`; }).join('')}
           </div>
           <button data-at-clear class="btn btn-ghost" style="padding:7px 12px;">${icon('trash',14)} Clear and paste new</button>
         </div>
