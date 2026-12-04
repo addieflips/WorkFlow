@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 3';
+const BUILD_ID = '2026-12-04 · 4';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7135,7 +7135,8 @@ function atMatchNames(text, people){
 }
 
 function atId(){ return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
-function atNameKey(s){ return String(s || '').toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ').trim(); }
+// Ignores periods and notes in brackets, so "Irina (PT)" and "Carla P" still match.
+function atNameKey(s){ return String(s || '').toLowerCase().replace(/\([^)]*\)/g, '').replace(/\./g, '').replace(/\s+/g, ' ').trim(); }
 function atList(text){ return String(text || '').split(/[,;\n]/).map(s => s.trim()).filter(Boolean); }
 
 function atData(){
@@ -7198,7 +7199,7 @@ function atParse(text){
 // Returns { assign: [{ personId, why } | null], loads: { id: n }, lastId }
 //   lastId: the last person (not "only") to be given one, so the next split starts after them.
 function atSplitCompute(items, people, rules, regions, absentIds, overrides){
-  const key = s => String(s || '').toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ').trim();
+  const key = s => String(s || '').toLowerCase().replace(/\([^)]*\)/g, '').replace(/\./g, '').replace(/\s+/g, ' ').trim();
   const absent = new Set(absentIds || []);
   const present = people.filter(p => !absent.has(p.id));
   const byName = new Map(present.map(p => [key(p.name), p]));
