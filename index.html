@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 1';
+const BUILD_ID = '2026-12-04 · 2';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7114,6 +7114,23 @@ const AT_RULE_SEED = [
 let atPaste = '';
 let atOpen = { team: false, rules: false, regions: false };
 let atNewPerson = '';
+let atOutPaste = '';
+let atOutMsg = '';
+
+// Names pasted from anywhere (a list, an email, Excel). Each one matches a
+// team member by full name, or by first name when only one person has it.
+function atMatchNames(text, people){
+  const names = String(text || '').split(/[\n,;\t]/).map(s => s.trim()).filter(Boolean);
+  const ids = new Set(), unknown = [];
+  names.forEach(n => {
+    const k = atNameKey(n);
+    let hit = people.filter(p => atNameKey(p.name) === k);
+    if (!hit.length) hit = people.filter(p => atNameKey(p.name).split(' ')[0] === k.split(' ')[0]);
+    if (hit.length > 1) hit = hit.filter(p => atNameKey(p.name).startsWith(k));
+    if (hit.length === 1) ids.add(hit[0].id); else unknown.push(n);
+  });
+  return { ids: [...ids], unknown };
+}
 
 function atId(){ return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 function atNameKey(s){ return String(s || '').toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ').trim(); }
@@ -7362,9 +7379,17 @@ function viewAtSplit(){
 
     <div class="card" style="margin-bottom:16px;">
       <label class="section">Who's out today</label>
-      <div class="hint" style="margin:0 0 8px;">Tap a name to mark them out. They get nothing today. This clears itself tomorrow.</div>
+      <div class="hint" style="margin:0 0 8px;">Tap a name, or paste the list below. Anyone out gets nothing today. This clears itself tomorrow.</div>
       <div style="display:flex; flex-wrap:wrap; gap:6px;">
         ${a.people.map(p => `<button data-at-out="${p.id}" class="filter-chip${absent.has(p.id) ? ' on' : ''}" title="${absent.has(p.id) ? 'Out today: tap to bring back' : 'Tap to mark out today'}">${absent.has(p.id) ? 'Out · ' : ''}${escapeHtml(p.name)}</button>`).join('')}
+      </div>
+      <div style="margin-top:10px;">
+        <textarea id="at-out-paste" rows="3" placeholder="Or paste who's out: one name per line, or separated by commas" style="width:100%; font-size:13px;">${escapeHtml(atOutPaste)}</textarea>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
+          <button data-at-out-load class="btn btn-primary" style="padding:6px 12px; font-size:13px;">Mark these out</button>
+          ${a.absent.ids.length ? `<button data-at-out-clear class="link-btn">Everyone's in</button>` : ''}
+        </div>
+        ${atOutMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOutMsg)}</div>` : ''}
       </div>
     </div>
 
@@ -7492,6 +7517,21 @@ function attachAtSplitHandlers(){
     a.absent.ids = a.absent.ids.includes(id) ? a.absent.ids.filter(x => x !== id) : [...a.absent.ids, id];
     save();
   });
+
+  const outPaste = document.getElementById('at-out-paste');
+  if (outPaste) outPaste.oninput = () => { atOutPaste = outPaste.value; };
+  const outLoad = document.querySelector('[data-at-out-load]');
+  if (outLoad) outLoad.onclick = () => {
+    const { ids, unknown } = atMatchNames(atOutPaste, a.people);
+    if (!ids.length && !unknown.length) { showToast('Paste the names first'); return; }
+    a.absent.ids = ids;
+    atOutMsg = unknown.length ? 'Not matched to anyone on the team: ' + unknown.join(', ') : '';
+    atOutPaste = unknown.join('\n');
+    save();
+    showToast(ids.length + ' marked out today');
+  };
+  const outClear = document.querySelector('[data-at-out-clear]');
+  if (outClear) outClear.onclick = () => { a.absent.ids = []; atOutMsg = ''; save(); };
 
   // Paste and split
   const paste = document.getElementById('at-paste');
