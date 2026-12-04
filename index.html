@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 6';
+const BUILD_ID = '2026-12-04 · 7';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7151,7 +7151,8 @@ function atData(){
   // Regions saved before codes existed pick up the usual ones once.
   a.regions.forEach(r => { if (!Array.isArray(r.codes)) r.codes = (AT_REGION_CODES[r.name] || []).slice(); });
   // Who is out applies to one day only, so the list starts over each morning.
-  if (!a.absent || a.absent.date !== todayKey()) a.absent = { date: todayKey(), ids: [] };
+  if (!a.absent || a.absent.date !== todayKey()) a.absent = { date: todayKey(), ids: [], half: [] };
+  if (!Array.isArray(a.absent.half)) a.absent.half = [];   // on a half day: half the share
   if (!a.batch) a.batch = { rows: [], header: null, col: -1, overrides: {} };
   if (typeof a.lastAssigned !== 'string') a.lastAssigned = '';   // person id
   if (!a.batch.overrides) a.batch.overrides = {};
@@ -7206,13 +7207,18 @@ function atParse(text){
 //   rules:     [{ market, owners:[names], backups:[names] }]
 //   regions:   [{ name, countries }]
 //   absentIds: ids of people who are out
+//   halfIds:   ids of people on a half day, who get half as many
 //   overrides: { itemIndex: personId } picked by hand
 // People are in rotation order: the first one is served first on every tie.
 // Returns { assign: [{ personId, why } | null], loads: { id: n }, lastId }
 //   lastId: the last person (not "only") to be given one, so the next split starts after them.
-function atSplitCompute(items, people, rules, regions, absentIds, overrides){
+function atSplitCompute(items, people, rules, regions, absentIds, overrides, halfIds){
   const key = s => String(s || '').toLowerCase().replace(/\([^)]*\)/g, '').replace(/\./g, '').replace(/\s+/g, ' ').trim();
   const absent = new Set(absentIds || []);
+  const halfSet = new Set(halfIds || []);
+  const w = p => halfSet.has(p.id) ? 0.5 : 1;
+  // Who should get the next one: fewest for their day, so a half day fills at half the rate.
+  const after = p => (loads[p.id] + 1) / w(p);
   const present = people.filter(p => !absent.has(p.id));
   const byName = new Map(present.map(p => [key(p.name), p]));
   const loads = {}; people.forEach(p => loads[p.id] = 0);
@@ -7239,10 +7245,10 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides){
   // the markets reserved for "only" people, such as Japan.
   const reservedAll = new Set();
   present.filter(p => p.only).forEach(p => (p.priorities || []).forEach(e => expand(e).forEach(m => reservedAll.add(m))));
-  const flexCount = present.filter(p => !p.only).length;
+  const flexCount = present.filter(p => !p.only).reduce((n, p) => n + w(p), 0);
   const flexItems = items.filter(it => !reservedAll.has(key(it.market))).length;
   const share = flexCount ? Math.ceil(flexItems / flexCount) : Infinity;
-  const lowest = list => list.slice().sort((a, b) => loads[a.id] - loads[b.id] || order.get(a.id) - order.get(b.id))[0];
+  const lowest = list => list.slice().sort((a, b) => after(a) - after(b) || order.get(a.id) - order.get(b.id))[0];
   rules.forEach(rule => {
     const m = key(rule.market);
     if (!m) return;
@@ -7252,7 +7258,7 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides){
     const backups = (rule.backups || []).map(find).filter(Boolean).filter(p => !owners.includes(p));
     items.forEach((it, i) => {
       if (assign[i] || key(it.market) !== m) return;
-      const open = owners.filter(p => loads[p.id] < share);
+      const open = owners.filter(p => loads[p.id] < Math.ceil(share * w(p)));
       if (open.length) return give(i, lowest(open), rule.market + ' rule');
       if (backups.length) return give(i, lowest(backups), rule.market + (owners.length ? ' rule (over their share)' : ' rule (backup)'));
     });
@@ -7293,8 +7299,8 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides){
       const c = pick(p);
       if (!c) return;
       const better = !best
-        || loads[p.id] < loads[best.p.id]
-        || (loads[p.id] === loads[best.p.id] && (
+        || after(p) < after(best.p)
+        || (after(p) === after(best.p) && (
              (p.only && !best.p.only)
           || (p.only === best.p.only && order.get(p.id) < order.get(best.p.id))));
       if (better) best = { p, c };
@@ -7318,7 +7324,7 @@ function atResult(){
   // Priorities are kept as typed ("US", "brazil"); read them as the country names the rows use.
   const people = a.people.map(p => Object.assign({}, p, { priorities: (p.priorities || []).map(atMarket) }));
   const rules = a.rules.map(r => Object.assign({}, r, { market: atMarket(r.market) }));
-  return atSplitCompute(items, atRotation(people), rules, a.regions, a.absent.ids, a.batch.overrides);
+  return atSplitCompute(items, atRotation(people), rules, a.regions, a.absent.ids, a.batch.overrides, a.absent.half);
 }
 
 // Priority entries that are neither a region nor a known country, so a typo shows.
@@ -7335,6 +7341,7 @@ function viewAtSplit(){
   const rotation = atRotation(a.people);
   const nameOf = id => (a.people.find(p => p.id === id) || {}).name || '';
   const absent = new Set(a.absent.ids);
+  const half = new Set(a.absent.half);
   const unassigned = assign.filter(x => !x).length;
   const byMarket = new Map();
   rows.forEach(r => byMarket.set(r.market || 'No country', (byMarket.get(r.market || 'No country') || 0) + 1));
@@ -7443,16 +7450,20 @@ function viewAtSplit(){
     </div>
 
     <div class="card" style="margin-bottom:16px;">
-      <label class="section">Who's out today</label>
-      <div class="hint" style="margin:0 0 8px;">Tap a name, or paste the list below. Anyone out gets nothing today. This clears itself tomorrow.</div>
+      <label class="section">Who's out or on a half day today</label>
+      <div class="hint" style="margin:0 0 8px;">Tap a name to switch it: in → out → half day → in. Anyone out gets nothing; a half day gets half as many. This clears itself tomorrow.</div>
       <div style="display:flex; flex-wrap:wrap; gap:6px;">
-        ${a.people.map(p => `<button data-at-out="${p.id}" class="filter-chip${absent.has(p.id) ? ' on' : ''}" title="${absent.has(p.id) ? 'Out today: tap to bring back' : 'Tap to mark out today'}">${absent.has(p.id) ? 'Out · ' : ''}${escapeHtml(p.name)}</button>`).join('')}
+        ${a.people.map(p => {
+          const st = absent.has(p.id) ? 'out' : half.has(p.id) ? 'half' : 'in';
+          return `<button data-at-out="${p.id}" class="filter-chip${st !== 'in' ? ' on' : ''}" style="${st === 'half' ? 'background:#FDF4E1; color:#8A5A0B; border-color:#F0D9A8;' : ''}" title="${st === 'out' ? 'Out today: tap for a half day' : st === 'half' ? 'Half day: tap to bring back in full' : 'Tap to mark out today'}">${st === 'out' ? 'Out · ' : st === 'half' ? '½ day · ' : ''}${escapeHtml(p.name)}</button>`;
+        }).join('')}
       </div>
       <div style="margin-top:10px;">
-        <textarea id="at-out-paste" rows="3" placeholder="Or paste who's out: one name per line, or separated by commas" style="width:100%; font-size:13px;">${escapeHtml(atOutPaste)}</textarea>
+        <textarea id="at-out-paste" rows="3" placeholder="Or paste names, one per line. A line that says half, such as Tanya (half day), is marked a half day." style="width:100%; font-size:13px;">${escapeHtml(atOutPaste)}</textarea>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
           <button data-at-out-load class="btn btn-primary" style="padding:6px 12px; font-size:13px;">Mark these out</button>
-          ${a.absent.ids.length ? `<button data-at-out-clear class="link-btn">Everyone's in</button>` : ''}
+          <button data-at-half-load class="btn btn-ghost" style="padding:6px 12px; font-size:13px;">Mark these half day</button>
+          ${a.absent.ids.length || a.absent.half.length ? `<button data-at-out-clear class="link-btn">Everyone's in, full day</button>` : ''}
         </div>
         ${atOutMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOutMsg)}</div>` : ''}
       </div>
@@ -7477,27 +7488,34 @@ function viewAtSplit(){
 
     ${rows.length ? `
       <div class="card" style="margin-bottom:16px;">
-        <label class="section">2. Who gets what</label>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+          <label class="section" style="margin:0;">2. Names, in the order you pasted</label>
+          <button data-at-copy="names" class="btn btn-primary" style="padding:7px 14px;">${icon('copy',14)} Copy names</button>
+        </div>
+        <textarea readonly rows="${Math.min(rows.length, 14)}" style="width:100%; max-width:320px; font-size:13.5px; line-height:1.5;">${escapeHtml(rows.map((r, i) => assign[i] ? nameOf(assign[i].personId) : '').join('\n'))}</textarea>
+        <div class="hint" style="margin-top:4px;">One name per AT/Swap, nothing else.${unassigned ? ' A blank line means nobody could take it: pick someone under Check or change each row.' : ''}</div>
+      </div>
+
+      <details class="card" style="margin-bottom:16px;">
+        <summary class="section" style="cursor:pointer; margin:0;">Who gets what</summary>
+        <div style="margin-top:10px;"></div>
         <div class="orph-table-wrap"><table class="orph-table">
           <thead><tr><th>Name</th><th>Total</th><th>Markets</th></tr></thead>
           <tbody>${a.people.map(p => `<tr${absent.has(p.id) ? ' style="opacity:.55;"' : ''}>
-            <td><b>${escapeHtml(p.name)}</b>${absent.has(p.id) ? ' <span class="orph-pill">out</span>' : ''}</td>
+            <td><b>${escapeHtml(p.name)}</b>${absent.has(p.id) ? ' <span class="orph-pill">out</span>' : half.has(p.id) ? ' <span class="orph-pill orph-pill-warn">½ day</span>' : ''}</td>
             <td>${loads[p.id] || 0}</td>
             <td>${marketOf(p.id).map(([m, n]) => `<span class="orph-pill" style="margin:0 4px 4px 0; display:inline-block;">${escapeHtml(m)} · ${n}</span>`).join('') || '<span class="subtle">—</span>'}</td>
           </tr>`).join('')}</tbody>
         </table></div>
-        ${unassigned ? `<div class="orph-geo">${unassigned} could not be given to anyone: everyone who could take them is out or only takes other markets. Pick someone in the list below.</div>` : ''}
-      </div>
+        ${unassigned ? `<div class="orph-geo">${unassigned} could not be given to anyone: everyone who could take them is out or only takes other markets. Pick someone under Check or change each row.</div>` : ''}
+      </details>
 
-      <div class="card" style="margin-bottom:16px;">
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
-          <label class="section" style="margin:0;">3. Each AT / Swap</label>
-          <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button data-at-copy="names" class="btn btn-primary" style="padding:6px 12px; font-size:13px;">${icon('copy',13)} Copy names column</button>
-            <button data-at-copy="table" class="btn btn-ghost" style="padding:6px 12px; font-size:13px;">${icon('copy',13)} Copy whole table</button>
-          </div>
+      <details class="card" style="margin-bottom:16px;"${unassigned ? ' open' : ''}>
+        <summary class="section" style="cursor:pointer; margin:0;">Check or change each row</summary>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:10px 0;">
+          <div class="hint" style="margin:0;">Change anyone with the dropdown; the rest are re-split around it.</div>
+          <button data-at-copy="table" class="btn btn-ghost" style="padding:6px 12px; font-size:13px;">${icon('copy',13)} Copy whole table</button>
         </div>
-        <div class="hint" style="margin:0 0 10px;"><b>Copy names column</b> gives one name per row in the order you pasted, to paste beside your sheet. Change anyone with the dropdown; the rest are re-split around it.</div>
         <div class="orph-table-wrap"><table class="orph-table">
           <thead><tr>${(a.batch.header || []).map(h => `<th>${escapeHtml(h)}</th>`).join('') || '<th>Row</th>'}<th>Market</th><th>Assigned to</th><th>Why</th></tr></thead>
           <tbody>${rows.map((r, i) => {
@@ -7512,7 +7530,7 @@ function viewAtSplit(){
               <td class="subtle">${x ? escapeHtml(x.why) : '—'}${a.batch.overrides[i] ? ` <a href="#" data-at-unpin="${i}" style="color:var(--primary-dark);">undo</a>` : ''}</td>
             </tr>`; }).join('')}</tbody>
         </table></div>
-      </div>
+      </details>
     ` : ''}
   `;
 }
@@ -7580,7 +7598,10 @@ function attachAtSplitHandlers(){
   // Who's out
   all('[data-at-out]', el => el.onclick = () => {
     const id = el.getAttribute('data-at-out');
-    a.absent.ids = a.absent.ids.includes(id) ? a.absent.ids.filter(x => x !== id) : [...a.absent.ids, id];
+    // in -> out -> half day -> in
+    if (a.absent.ids.includes(id)) { a.absent.ids = a.absent.ids.filter(x => x !== id); a.absent.half = [...a.absent.half.filter(x => x !== id), id]; }
+    else if (a.absent.half.includes(id)) a.absent.half = a.absent.half.filter(x => x !== id);
+    else a.absent.ids = [...a.absent.ids, id];
     save();
   });
 
@@ -7615,17 +7636,27 @@ function attachAtSplitHandlers(){
   const outPaste = document.getElementById('at-out-paste');
   if (outPaste) outPaste.oninput = () => { atOutPaste = outPaste.value; };
   const outLoad = document.querySelector('[data-at-out-load]');
-  if (outLoad) outLoad.onclick = () => {
-    const { ids, unknown } = atMatchNames(atOutPaste, a.people);
-    if (!ids.length && !unknown.length) { showToast('Paste the names first'); return; }
-    a.absent.ids = ids;
+  // A pasted list replaces today's. Lines that mention "half" are half days.
+  const loadDay = allHalf => {
+    const lines = String(atOutPaste || '').split(/[\n,;\t]/).map(x => x.trim()).filter(Boolean);
+    if (!lines.length) { showToast('Paste the names first'); return; }
+    const isHalf = l => allHalf || /half|½/i.test(l);
+    const clean = l => l.replace(/[-–—:]?\s*(half(\s*day)?|½)\s*$/i, '').trim();
+    const out = atMatchNames(lines.filter(l => !isHalf(l)).map(clean).join('\n'), a.people);
+    const hd = atMatchNames(lines.filter(isHalf).map(clean).join('\n'), a.people);
+    if (allHalf) { a.absent.half = hd.ids; a.absent.ids = a.absent.ids.filter(id => !hd.ids.includes(id)); }
+    else { a.absent.ids = out.ids; a.absent.half = hd.ids.filter(id => !out.ids.includes(id)); }
+    const unknown = [...out.unknown, ...hd.unknown];
     atOutMsg = unknown.length ? 'Not matched to anyone on the team: ' + unknown.join(', ') : '';
     atOutPaste = unknown.join('\n');
     save();
-    showToast(ids.length + ' marked out today');
+    showToast([a.absent.ids.length ? a.absent.ids.length + ' out' : '', a.absent.half.length ? a.absent.half.length + ' on a half day' : ''].filter(Boolean).join(', ') || 'Everyone in');
   };
+  if (outLoad) outLoad.onclick = () => loadDay(false);
+  const halfLoad = document.querySelector('[data-at-half-load]');
+  if (halfLoad) halfLoad.onclick = () => loadDay(true);
   const outClear = document.querySelector('[data-at-out-clear]');
-  if (outClear) outClear.onclick = () => { a.absent.ids = []; atOutMsg = ''; save(); };
+  if (outClear) outClear.onclick = () => { a.absent.ids = []; a.absent.half = []; atOutMsg = ''; save(); };
 
   // Paste and split
   const paste = document.getElementById('at-paste');
