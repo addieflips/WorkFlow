@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 4';
+const BUILD_ID = '2026-12-04 · 5';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7095,6 +7095,9 @@ const AT_REGION_SEED = [
   { name: 'North America', countries: ['United States','Canada'] },
   { name: 'Asia Pacific', countries: ['Japan','South Korea','China','Taiwan','Hong Kong','Singapore','Malaysia','Thailand','Indonesia','Philippines','Australia','New Zealand','India'] },
 ];
+// Codes a sheet may use for a whole region rather than a country ("EUR").
+const AT_REGION_CODES = { 'Latin America': ['LATAM','LAT','LA'], 'Europe': ['EUR','EU','EMEA'], 'North America': ['NAM'], 'Asia Pacific': ['APAC','ASIA'] };
+AT_REGION_SEED.forEach(r => { r.codes = (AT_REGION_CODES[r.name] || []).slice(); });
 // The team rules as first described. Everyone else is added on the page.
 const AT_PEOPLE_SEED = [
   { name: 'Kasumi',    priorities: ['Japan'],  only: true },
@@ -7145,6 +7148,8 @@ function atData(){
   if (!Array.isArray(a.people)) a.people = AT_PEOPLE_SEED.map(p => Object.assign({ id: atId() }, JSON.parse(JSON.stringify(p))));
   if (!Array.isArray(a.rules)) a.rules = JSON.parse(JSON.stringify(AT_RULE_SEED));
   if (!Array.isArray(a.regions)) a.regions = JSON.parse(JSON.stringify(AT_REGION_SEED));
+  // Regions saved before codes existed pick up the usual ones once.
+  a.regions.forEach(r => { if (!Array.isArray(r.codes)) r.codes = (AT_REGION_CODES[r.name] || []).slice(); });
   // Who is out applies to one day only, so the list starts over each morning.
   if (!a.absent || a.absent.date !== todayKey()) a.absent = { date: todayKey(), ids: [] };
   if (!a.batch) a.batch = { rows: [], header: null, col: -1, overrides: {} };
@@ -7157,15 +7162,22 @@ function atData(){
 function atMarket(raw){
   const t = String(raw || '').trim();
   if (!t) return '';
-  const region = atData().regions.find(r => atNameKey(r.name) === atNameKey(t));
+  const region = atRegionFor(t);
   if (region) return region.name;
   const hit = orphanCountryTable().byName.get(orphanNorm(t));
   if (hit && hit.match !== 'CHECK COUNTRY') return hit.match;
   return t.toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
 }
+// A region by its name or one of its codes ("Europe", "EUR").
+function atRegionFor(text){
+  const k = atNameKey(text);
+  if (!k) return null;
+  return atData().regions.find(r => atNameKey(r.name) === k || (r.codes || []).some(c => atNameKey(c) === k)) || null;
+}
 function atIsCountryCell(cell){
   const n = orphanNorm(cell);
   if (!n) return false;
+  if (atRegionFor(cell)) return true;
   const hit = orphanCountryTable().byName.get(n);
   if (hit && hit.match !== 'CHECK COUNTRY') return true;
   return atData().regions.some(r => r.countries.some(c => orphanNorm(c) === n));
@@ -7209,7 +7221,8 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides){
   const give = (i, p, why) => { assign[i] = { personId: p.id, why }; loads[p.id]++; };
   const expand = entry => {
     const r = regions.find(x => key(x.name) === key(entry));
-    return r ? r.countries.map(key) : [key(entry)];
+    // A region covers its countries, and rows marked with just the region ("EUR").
+    return r ? [key(r.name), ...r.countries.map(key)] : [key(entry)];
   };
 
   // 1. Picked by hand.
@@ -7389,10 +7402,13 @@ function viewAtSplit(){
     ${atOpen.regions ? `
       <div class="card" style="margin-bottom:16px;">
         <label class="section">Regions</label>
-        <div class="hint" style="margin:0 0 10px;">A region can be used in anyone's priorities instead of naming each country. A country can sit in more than one region. Country codes such as BRA or ESP are read as the country.</div>
+        <div class="hint" style="margin:0 0 10px;">A region can be used in anyone's priorities instead of naming each country. A country can sit in more than one region. Country codes such as BRA or ITA are read as the country. Under each name, the codes your sheet uses for the whole region (such as EUR): those rows go to people with that region in their priorities.</div>
         ${a.regions.map((r, i) => `
           <div style="display:flex; gap:8px; align-items:flex-start; margin-bottom:8px;">
-            <input data-at-gname="${i}" value="${escapeAttr(r.name)}" style="width:150px; padding:5px 8px; font-size:13px;" />
+            <div style="display:flex; flex-direction:column; gap:4px; width:150px;">
+              <input data-at-gname="${i}" value="${escapeAttr(r.name)}" style="padding:5px 8px; font-size:13px;" />
+              <input data-at-gcodes="${i}" value="${escapeAttr((r.codes || []).join(', '))}" placeholder="Codes, e.g. EUR" title="Codes your sheet uses for this whole region" style="padding:4px 8px; font-size:12px;" />
+            </div>
             <textarea data-at-gcountries="${i}" rows="2" style="flex:1; font-size:12.5px;">${escapeHtml(r.countries.join(', '))}</textarea>
             <button data-at-gdel="${i}" class="icon-btn danger" title="Remove this region">${icon('trash',14)}</button>
           </div>`).join('')}
@@ -7480,7 +7496,7 @@ function viewAtSplit(){
           <tbody>${rows.map((r, i) => {
             const x = assign[i];
             return `<tr class="${!x ? 'orph-bad' : !r.market ? 'orph-warn' : ''}">
-              ${a.batch.header ? r.cells.map(c => `<td>${escapeHtml(c)}</td>`).join('') : `<td>${escapeHtml(r.cells.join(' · '))}</td>`}
+              ${a.batch.header ? r.cells.map(c => `<td>${escapeHtml(c)}</td>`).join('') : `<td>${escapeHtml(r.cells.filter(Boolean).join(' · '))}</td>`}
               <td>${escapeHtml(r.market || 'No country')}</td>
               <td><select data-at-assign="${i}" class="orph-pick">
                 ${x ? '' : '<option value="">Pick someone</option>'}
@@ -7547,6 +7563,7 @@ function attachAtSplitHandlers(){
     g.countries = atList(el.value).map(c => { const hit = orphanCountryTable().byName.get(orphanNorm(c)); return hit && hit.match !== 'CHECK COUNTRY' ? hit.match : c; });
     save();
   });
+  all('[data-at-gcodes]', el => el.onchange = () => { const g = a.regions[+el.getAttribute('data-at-gcodes')]; if (g) { g.codes = atList(el.value); save(); } });
   all('[data-at-gdel]', el => el.onclick = () => { a.regions.splice(+el.getAttribute('data-at-gdel'), 1); save(); });
   const gadd = document.querySelector('[data-at-gadd]');
   if (gadd) gadd.onclick = () => { a.regions.push({ name: 'New region', countries: [] }); save(); };
@@ -7634,8 +7651,11 @@ function attachAtSplitHandlers(){
     let text;
     if (kind === 'names') text = a.batch.rows.map((r, i) => nameOf(i)).join('\n');
     else {
-      const head = [...(a.batch.header || ['Row']), 'Market', 'Assigned to'];
-      text = [head, ...a.batch.rows.map((r, i) => [...(a.batch.header ? r.cells : [r.cells.join(' ')]), r.market, nameOf(i)])].map(c => c.join('\t')).join('\n');
+      // Your own columns as pasted, then the market and who it went to.
+      const width = Math.max(0, ...a.batch.rows.map(r => r.cells.length));
+      const pad = cells => [...cells, ...Array(width - cells.length).fill('')];
+      const rows = a.batch.rows.map((r, i) => [...pad(r.cells), r.market, nameOf(i)]);
+      text = (a.batch.header ? [[...pad(a.batch.header), 'Market', 'Assigned to'], ...rows] : rows).map(c => c.join('\t')).join('\n');
     }
     navigator.clipboard.writeText(text).then(() => showToast(kind === 'names' ? 'Names copied' : 'Table copied'));
   });
