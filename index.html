@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 8';
+const BUILD_ID = '2026-12-04 · 9';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7324,8 +7324,9 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides, hal
 }
 
 // The team list in order, starting with the person after the last one assigned.
-function atRotation(people){
-  const i = people.findIndex(p => p.id === atData().lastAssigned);
+// lastId: who the rotation starts after (defaults to the saved Last assigned).
+function atRotation(people, lastId){
+  const i = people.findIndex(p => p.id === (lastId === undefined ? atData().lastAssigned : lastId));
   return i < 0 ? people : [...people.slice(i + 1), ...people.slice(0, i + 1)];
 }
 
@@ -7335,7 +7336,10 @@ function atResult(){
   // Priorities are kept as typed ("US", "brazil"); read them as the country names the rows use.
   const people = a.people.map(p => Object.assign({}, p, { priorities: (p.priorities || []).map(atMarket) }));
   const rules = a.rules.map(r => Object.assign({}, r, { market: atMarket(r.market) }));
-  return atSplitCompute(items, atRotation(people), rules, a.regions, a.absent.ids, a.batch.overrides, a.absent.half);
+  // A loaded list keeps the rotation it was split with, so saving who it ended
+  // with (for the next split) doesn't reshuffle the names already copied.
+  const startAfter = typeof a.batch.startAfter === 'string' ? a.batch.startAfter : a.lastAssigned;
+  return atSplitCompute(items, atRotation(people, startAfter), rules, a.regions, a.absent.ids, a.batch.overrides, a.absent.half);
 }
 
 // Priority entries that are neither a region nor a known country, so a typo shows.
@@ -7452,11 +7456,7 @@ function viewAtSplit(){
         <button data-at-order-load class="btn btn-primary" style="margin-top:6px; padding:6px 12px; font-size:13px;">Put the team in this order</button>
         ${atOrderMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOrderMsg)}</div>` : ''}
       </div>
-      ${rows.length && lastId && lastId !== a.lastAssigned ? `
-        <div class="orph-ok" style="margin-top:10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span>This split ends with <b>${escapeHtml(nameOf(lastId))}</b>. Once you've sent it, save them as last assigned so the next split starts after them.</span>
-          <button data-at-last-save="${lastId}" class="btn btn-primary" style="padding:5px 11px; font-size:12.5px;">Save ${escapeHtml(nameOf(lastId))} as last assigned</button>
-        </div>` : ''}
+
     </div>
 
     <div class="card" style="margin-bottom:16px;">
@@ -7504,6 +7504,13 @@ function viewAtSplit(){
         </div>
         <textarea readonly rows="${Math.min(rows.length, 14)}" style="width:100%; max-width:320px; font-size:13.5px; line-height:1.5;">${escapeHtml(rows.map((r, i) => assign[i] ? nameOf(assign[i].personId) : '').join('\n'))}</textarea>
         <div class="hint" style="margin-top:4px;">One name per AT/Swap, nothing else.${unassigned ? ' A blank line means nobody could take it: pick someone under Check or change each row.' : ''}</div>
+        ${lastId ? `
+          <div style="margin-top:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:14px;">
+            <span>Last assigned in this split: <b>${escapeHtml(nameOf(lastId))}</b></span>
+            ${lastId === a.lastAssigned
+              ? '<span class="orph-pill orph-pill-ok">Saved: the next split starts after them</span>'
+              : `<button data-at-last-save="${lastId}" class="btn btn-ghost" style="padding:5px 11px; font-size:12.5px;">Save for the next split</button>`}
+          </div>` : ''}
       </div>
 
       <details class="card" style="margin-bottom:16px;">
@@ -7693,7 +7700,7 @@ function attachAtSplitHandlers(){
   if (load) load.onclick = () => {
     const parsed = atParse(atPaste);
     if (!parsed.rows.length) { showToast('Paste the rows first'); return; }
-    a.batch = Object.assign(parsed, { overrides: {} });
+    a.batch = Object.assign(parsed, { overrides: {}, startAfter: a.lastAssigned });
     atPaste = ''; save();
   };
   const clear = document.querySelector('[data-at-clear]');
