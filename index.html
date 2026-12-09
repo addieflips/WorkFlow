@@ -684,7 +684,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 7';
+const BUILD_ID = '2026-12-04 · 11';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -7112,7 +7112,10 @@ const AT_PEOPLE_SEED = [
 const AT_RULE_SEED = [
   { market: 'Italy',  owners: ['Carla P.'], backups: ['Byron', 'Tanya', 'Isaac'] },
   { market: 'Russia', owners: ['Irina'],    backups: [] },
+  { market: 'Japan',  owners: ['Kasumi', 'Lena'], backups: ['Nobody'] },
 ];
+// "Nobody" in Backups keeps a market for its owners only: never anyone else.
+function atNobody(names){ return (names || []).some(n => /^(nobody|no one|none|noone)$/i.test(String(n).trim())); }
 
 let atPaste = '';
 let atOpen = { team: false, rules: false, regions: false };
@@ -7130,8 +7133,19 @@ function atMatchNames(text, people){
   names.forEach(n => {
     const k = atNameKey(n);
     let hit = people.filter(p => atNameKey(p.name) === k);
-    if (!hit.length) hit = people.filter(p => atNameKey(p.name).split(' ')[0] === k.split(' ')[0]);
-    if (hit.length > 1) hit = hit.filter(p => atNameKey(p.name).startsWith(k));
+    if (!hit.length) {
+      // Same first name, and the last names don't disagree: "Kasumi" = "Kasumi Tanaka",
+      // but "Angela S." is never "Angela A.", and "Carla M." is never just "Carla".
+      const [first, ...more] = k.split(' ');
+      const last = more.join(' ');
+      hit = people.filter(p => {
+        const [pf, ...pm] = atNameKey(p.name).split(' ');
+        const plast = pm.join(' ');
+        if (pf !== first) return false;
+        if (!last || !plast) return !(last && last.length <= 2);
+        return last[0] === plast[0] && (last.startsWith(plast) || plast.startsWith(last));
+      });
+    }
     if (hit.length === 1) ids.add(hit[0].id); else unknown.push(n);
   });
   return { ids: [...ids], unknown };
@@ -7147,6 +7161,11 @@ function atData(){
   const a = state.atSplit;
   if (!Array.isArray(a.people)) a.people = AT_PEOPLE_SEED.map(p => Object.assign({ id: atId() }, JSON.parse(JSON.stringify(p))));
   if (!Array.isArray(a.rules)) a.rules = JSON.parse(JSON.stringify(AT_RULE_SEED));
+  // Japan goes to Kasumi and Lena only. Saved rules from before get it once.
+  if (!a.japanRuleAdded) {
+    if (!a.rules.some(r => atNameKey(r.market) === 'japan')) a.rules.push({ market: 'Japan', owners: ['Kasumi', 'Lena'], backups: ['Nobody'] });
+    a.japanRuleAdded = true;
+  }
   if (!Array.isArray(a.regions)) a.regions = JSON.parse(JSON.stringify(AT_REGION_SEED));
   // Regions saved before codes existed pick up the usual ones once.
   a.regions.forEach(r => { if (!Array.isArray(r.codes)) r.codes = (AT_REGION_CODES[r.name] || []).slice(); });
@@ -7159,10 +7178,25 @@ function atData(){
   return a;
 }
 
+// Short codes sheets use that the shared country table doesn't know.
+const AT_CODE_ALIASES = { jp:'Japan', jap:'Japan', jpn:'Japan', br:'Brazil', it:'Italy', es:'Spain', ru:'Russia', mx:'Mexico', cl:'Chile', de:'Germany', fr:'France', gb:'United Kingdom', kr:'South Korea', tw:'Taiwan' };
+function atKnownMarket(raw){
+  const n = orphanNorm(raw);
+  if (!n) return '';
+  if (AT_CODE_ALIASES[n]) return AT_CODE_ALIASES[n];
+  const region = atRegionFor(raw);
+  if (region) return region.name;
+  const hit = orphanCountryTable().byName.get(n);
+  if (hit && hit.match !== 'CHECK COUNTRY') return hit.match;
+  if (atData().regions.some(r => r.countries.some(c => orphanNorm(c) === n))) return String(raw).trim();
+  return '';
+}
 // A country as the rest of the app names it ("BRA" -> "Brazil"), or a region name.
 function atMarket(raw){
   const t = String(raw || '').trim();
   if (!t) return '';
+  const known = atKnownMarket(t);
+  if (known) return known;
   const region = atRegionFor(t);
   if (region) return region.name;
   const hit = orphanCountryTable().byName.get(orphanNorm(t));
@@ -7178,6 +7212,7 @@ function atRegionFor(text){
 function atIsCountryCell(cell){
   const n = orphanNorm(cell);
   if (!n) return false;
+  if (AT_CODE_ALIASES[n]) return true;
   if (atRegionFor(cell)) return true;
   const hit = orphanCountryTable().byName.get(n);
   if (hit && hit.match !== 'CHECK COUNTRY') return true;
@@ -7196,7 +7231,10 @@ function atParse(text){
   const rows = body.map(line => {
     const cells = line.split('\t').map(c => c.trim());
     const raw = col >= 0 ? (cells[col] || '') : (cells.find(atIsCountryCell) || (cells.length === 1 ? cells[0] : ''));
-    return { cells, market: raw ? atMarket(raw) : '' };
+    const market = raw ? atMarket(raw) : '';
+    // A row whose two sides name different markets (US ... JPN) is flagged, not guessed.
+    const others = col >= 0 ? [] : [...new Set(cells.filter(atIsCountryCell).map(atMarket))].filter(m => m !== market);
+    return others.length ? { cells, market, others } : { cells, market };
   });
   return { rows, header, col };
 }
@@ -7249,6 +7287,7 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides, hal
   const flexItems = items.filter(it => !reservedAll.has(key(it.market))).length;
   const share = flexCount ? Math.ceil(flexItems / flexCount) : Infinity;
   const lowest = list => list.slice().sort((a, b) => after(a) - after(b) || order.get(a.id) - order.get(b.id))[0];
+  const held = new Set();   // kept for owners who are all out: left for you to assign
   rules.forEach(rule => {
     const m = key(rule.market);
     if (!m) return;
@@ -7256,8 +7295,11 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides, hal
     const find = n => byName.get(key(n)) || present.find(p => key(n).startsWith(key(p.name) + ' '));
     const owners = (rule.owners || []).map(find).filter(Boolean);
     const backups = (rule.backups || []).map(find).filter(Boolean).filter(p => !owners.includes(p));
+    const ownersOnly = (rule.backups || []).some(n => /^(nobody|no one|none|noone)$/i.test(String(n).trim()));
     items.forEach((it, i) => {
       if (assign[i] || key(it.market) !== m) return;
+      // Owners only: they share all of it, however many, and nobody else gets any.
+      if (ownersOnly) { if (owners.length) give(i, lowest(owners), rule.market + ' rule'); else held.add(i); return; }
       const open = owners.filter(p => loads[p.id] < Math.ceil(share * w(p)));
       if (open.length) return give(i, lowest(open), rule.market + ' rule');
       if (backups.length) return give(i, lowest(backups), rule.market + (owners.length ? ' rule (over their share)' : ' rule (backup)'));
@@ -7270,7 +7312,7 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides, hal
   let lastId = '';
   const remaining = new Map();   // market key -> [item index]
   items.forEach((it, i) => {
-    if (assign[i]) return;
+    if (assign[i] || held.has(i)) return;
     const m = key(it.market);
     if (!remaining.has(m)) remaining.set(m, []);
     remaining.get(m).push(i);
@@ -7313,8 +7355,9 @@ function atSplitCompute(items, people, rules, regions, absentIds, overrides, hal
 }
 
 // The team list in order, starting with the person after the last one assigned.
-function atRotation(people){
-  const i = people.findIndex(p => p.id === atData().lastAssigned);
+// lastId: who the rotation starts after (defaults to the saved Last assigned).
+function atRotation(people, lastId){
+  const i = people.findIndex(p => p.id === (lastId === undefined ? atData().lastAssigned : lastId));
   return i < 0 ? people : [...people.slice(i + 1), ...people.slice(0, i + 1)];
 }
 
@@ -7324,7 +7367,10 @@ function atResult(){
   // Priorities are kept as typed ("US", "brazil"); read them as the country names the rows use.
   const people = a.people.map(p => Object.assign({}, p, { priorities: (p.priorities || []).map(atMarket) }));
   const rules = a.rules.map(r => Object.assign({}, r, { market: atMarket(r.market) }));
-  return atSplitCompute(items, atRotation(people), rules, a.regions, a.absent.ids, a.batch.overrides, a.absent.half);
+  // A loaded list keeps the rotation it was split with, so saving who it ended
+  // with (for the next split) doesn't reshuffle the names already copied.
+  const startAfter = typeof a.batch.startAfter === 'string' ? a.batch.startAfter : a.lastAssigned;
+  return atSplitCompute(items, atRotation(people, startAfter), rules, a.regions, a.absent.ids, a.batch.overrides, a.absent.half);
 }
 
 // Priority entries that are neither a region nor a known country, so a typo shows.
@@ -7350,7 +7396,7 @@ function viewAtSplit(){
     rows.forEach((r, i) => { if (assign[i] && assign[i].personId === pid) m.set(r.market || 'No country', (m.get(r.market || 'No country') || 0) + 1); });
     return [...m.entries()].sort((x, y) => y[1] - x[1]);
   };
-  const ruleNameCheck = names => names.filter(n => !a.people.some(p => atNameKey(p.name) === atNameKey(n) || atNameKey(n).startsWith(atNameKey(p.name) + ' ')));
+  const ruleNameCheck = names => names.filter(n => !atNobody([n]) && !a.people.some(p => atNameKey(p.name) === atNameKey(n) || atNameKey(n).startsWith(atNameKey(p.name) + ' ')));
 
   return `
     <div class="page-header">
@@ -7368,7 +7414,7 @@ function viewAtSplit(){
     ${atOpen.team ? `
       <div class="card" style="margin-bottom:16px;">
         <label class="section">Team and priorities</label>
-        <div class="hint" style="margin:0 0 10px;">The list order is the rotation: the split starts with the person after <b>Last assigned</b>, and when it doesn't divide evenly the people at the start get one extra. Use the arrows, or paste the order below. List markets in order, separated by commas: 1st, 2nd, 3rd. A region such as <b>Latin America</b> or <b>Europe</b> covers every country in it (see Regions). Once their list runs out, people get whatever is left, unless <b>Only these</b> is ticked: then they get nothing more.</div>
+        <div class="hint" style="margin:0 0 10px;">The list order is the rotation: the split starts with the person after <b>Last assigned</b>, and when it doesn't divide evenly the people at the start get one extra. Use the arrows, or paste the order in the Rotation box. List markets in order, separated by commas: 1st, 2nd, 3rd. A region such as <b>Latin America</b> or <b>Europe</b> covers every country in it (see Regions). Once their list runs out, people get whatever is left, unless <b>Only these</b> is ticked: then they get nothing more.</div>
         <div class="orph-table-wrap"><table class="orph-table">
           <thead><tr><th></th><th>Name</th><th>Priorities, in order</th><th>Only these</th><th></th></tr></thead>
           <tbody>${a.people.map((p, pi) => {
@@ -7386,18 +7432,12 @@ function viewAtSplit(){
           <input id="at-new-person" value="${escapeAttr(atNewPerson)}" placeholder="New person's name" style="width:220px; padding:6px 10px; font-size:13px;" />
           <button data-at-padd class="btn btn-primary" style="padding:6px 12px; font-size:13px;">${icon('plus',13)} Add</button>
         </div>
-        <details style="margin-top:12px;"${atOrderMsg ? ' open' : ''}>
-          <summary class="subtle" style="cursor:pointer; font-size:13px;">Paste the rotation order</summary>
-          <textarea id="at-order-paste" rows="5" placeholder="One name per line, in order" style="width:100%; font-size:13px; margin-top:6px;">${escapeHtml(atOrderPaste)}</textarea>
-          <button data-at-order-load class="btn btn-primary" style="margin-top:6px; padding:6px 12px; font-size:13px;">Put the team in this order</button>
-          ${atOrderMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOrderMsg)}</div>` : ''}
-        </details>
       </div>` : ''}
 
     ${atOpen.rules ? `
       <div class="card" style="margin-bottom:16px;">
         <label class="section">Market rules</label>
-        <div class="hint" style="margin:0 0 10px;">The people in <b>Gets all</b> get that market first, up to an even share like everyone else. Anything over their share goes to <b>Backups</b>, and if they are out, the backups take all of it. Leave Backups empty to let anyone take it. Names separated by commas, as they appear in Team.</div>
+        <div class="hint" style="margin:0 0 10px;">The people in <b>Gets all</b> get that market first, up to an even share like everyone else. Anything over their share goes to <b>Backups</b>, and if they are out, the backups take all of it. Leave Backups empty to let anyone take it. Type <b>Nobody</b> in Backups to keep the market for them alone (like Japan): they share all of it, and if they're all out it's left for you to assign. Names separated by commas, as they appear in Team.</div>
         <div class="orph-table-wrap"><table class="orph-table">
           <thead><tr><th>Market</th><th>Gets all</th><th>Backups</th><th></th></tr></thead>
           <tbody>${a.rules.map((r, i) => {
@@ -7442,11 +7482,12 @@ function viewAtSplit(){
         </select>
         <span class="subtle">Starts with <b>${escapeHtml((rotation.find(p => !absent.has(p.id) && !p.only) || {}).name || '—')}</b></span>
       </div>
-      ${rows.length && lastId && lastId !== a.lastAssigned ? `
-        <div class="orph-ok" style="margin-top:10px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span>This split ends with <b>${escapeHtml(nameOf(lastId))}</b>. Once you've sent it, save them as last assigned so the next split starts after them.</span>
-          <button data-at-last-save="${lastId}" class="btn btn-primary" style="padding:5px 11px; font-size:12.5px;">Save ${escapeHtml(nameOf(lastId))} as last assigned</button>
-        </div>` : ''}
+      <div style="margin-top:12px;">
+        <textarea id="at-order-paste" rows="4" placeholder="Paste the rotation order here, one name per line. You can add a last line like: Last assigned Ruth" style="width:100%; font-size:13px;">${escapeHtml(atOrderPaste)}</textarea>
+        <button data-at-order-load class="btn btn-primary" style="margin-top:6px; padding:6px 12px; font-size:13px;">Put the team in this order</button>
+        ${atOrderMsg ? `<div class="hint" style="margin-top:6px; color:#B4690E;">${escapeHtml(atOrderMsg)}</div>` : ''}
+      </div>
+
     </div>
 
     <div class="card" style="margin-bottom:16px;">
@@ -7475,7 +7516,7 @@ function viewAtSplit(){
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <span style="font-size:13.5px;"><b>${rows.length}</b> loaded:</span>
-            ${[...byMarket.entries()].sort((x, y) => y[1] - x[1]).map(([m, n]) => `<span class="orph-pill${m === 'No country' ? ' orph-pill-bad' : ''}">${escapeHtml(m)} · ${n}</span>`).join('')}
+            ${[...byMarket.entries()].sort((x, y) => y[1] - x[1]).map(([m, n]) => { const bad = m === 'No country' || !atKnownMarket(m); return `<span class="orph-pill${bad ? ' orph-pill-bad' : ''}"${bad ? ' title="Not a known country or region, so only people with no match left can take these. Add the code to a region under Regions."' : ''}>${escapeHtml(m)}${bad && m !== 'No country' ? ' (unknown)' : ''} · ${n}</span>`; }).join('')}
           </div>
           <button data-at-clear class="btn btn-ghost" style="padding:7px 12px;">${icon('trash',14)} Clear and paste new</button>
         </div>
@@ -7493,7 +7534,16 @@ function viewAtSplit(){
           <button data-at-copy="names" class="btn btn-primary" style="padding:7px 14px;">${icon('copy',14)} Copy names</button>
         </div>
         <textarea readonly rows="${Math.min(rows.length, 14)}" style="width:100%; max-width:320px; font-size:13.5px; line-height:1.5;">${escapeHtml(rows.map((r, i) => assign[i] ? nameOf(assign[i].personId) : '').join('\n'))}</textarea>
-        <div class="hint" style="margin-top:4px;">One name per AT/Swap, nothing else.${unassigned ? ' A blank line means nobody could take it: pick someone under Check or change each row.' : ''}</div>
+        <div class="hint" style="margin-top:4px;">One name per AT/Swap, nothing else.</div>
+        ${unassigned ? `<div class="orph-geo">${unassigned} left blank: nobody who can take ${unassigned === 1 ? 'it' : 'them'} is in today (for example Japan with Kasumi and Lena both out). Pick someone under <b>Check or change each row</b>.</div>` : ''}
+        ${rows.some(r => r.others) ? `<div class="orph-geo">${rows.filter(r => r.others).length} row${rows.filter(r => r.others).length === 1 ? ' names' : 's name'} two different markets, and the first one was used. Check them under <b>Check or change each row</b>.</div>` : ''}
+        ${lastId ? `
+          <div style="margin-top:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:14px;">
+            <span>Last assigned in this split: <b>${escapeHtml(nameOf(lastId))}</b></span>
+            ${lastId === a.lastAssigned
+              ? '<span class="orph-pill orph-pill-ok">Saved: the next split starts after them</span>'
+              : `<button data-at-last-save="${lastId}" class="btn btn-ghost" style="padding:5px 11px; font-size:12.5px;">Save for the next split</button>`}
+          </div>` : ''}
       </div>
 
       <details class="card" style="margin-bottom:16px;">
@@ -7520,9 +7570,9 @@ function viewAtSplit(){
           <thead><tr>${(a.batch.header || []).map(h => `<th>${escapeHtml(h)}</th>`).join('') || '<th>Row</th>'}<th>Market</th><th>Assigned to</th><th>Why</th></tr></thead>
           <tbody>${rows.map((r, i) => {
             const x = assign[i];
-            return `<tr class="${!x ? 'orph-bad' : !r.market ? 'orph-warn' : ''}">
+            return `<tr class="${!x ? 'orph-bad' : !r.market || r.others ? 'orph-warn' : ''}">
               ${a.batch.header ? r.cells.map(c => `<td>${escapeHtml(c)}</td>`).join('') : `<td>${escapeHtml(r.cells.filter(Boolean).join(' · '))}</td>`}
-              <td>${escapeHtml(r.market || 'No country')}</td>
+              <td>${escapeHtml(r.market || 'No country')}${r.others ? `<div class="hint" style="color:#B4690E;">Also says ${escapeHtml(r.others.join(', '))}</div>` : ''}</td>
               <td><select data-at-assign="${i}" class="orph-pick">
                 ${x ? '' : '<option value="">Pick someone</option>'}
                 ${a.people.map(p => `<option value="${p.id}" ${x && x.personId === p.id ? 'selected' : ''}>${escapeHtml(p.name)}${absent.has(p.id) ? ' (out)' : ''}</option>`).join('')}
@@ -7620,17 +7670,35 @@ function attachAtSplitHandlers(){
   if (orderPaste) orderPaste.oninput = () => { atOrderPaste = orderPaste.value; };
   const orderLoad = document.querySelector('[data-at-order-load]');
   if (orderLoad) orderLoad.onclick = () => {
-    const lines = String(atOrderPaste).split(/[\n,;\t]/).map(x => x.trim()).filter(Boolean);
-    if (!lines.length) { showToast('Paste the names first'); return; }
-    const picked = [], unknown = [];
-    lines.forEach(n => { const m = atMatchNames(n, a.people).ids[0]; if (m && !picked.includes(m)) picked.push(m); else if (!m) unknown.push(n); });
+    let lines = String(atOrderPaste).split(/[\n,;\t]/).map(x => x.trim()).filter(Boolean);
+    // "Last assigned Ruth" (or "Last assigned: Ruth") sets the last assigned person.
+    let lastName = '';
+    lines = lines.filter(l => { const m = l.match(/^last\s*assigned\s*[:\-]?\s*(.*)$/i); if (m) { lastName = m[1].trim(); return false; } return true; });
+    if (!lines.length && !lastName) { showToast('Paste the names first'); return; }
+    const picked = [], added = [], unsure = [];
+    lines.forEach(n => {
+      let id = atMatchNames(n, a.people).ids[0];
+      // A bare first name shared by two people ("Carla" with Carla P. and Carla M.) needs the initial.
+      const first = atNameKey(n).split(' ')[0];
+      if (!id && !atNameKey(n).includes(' ') && a.people.some(p => atNameKey(p.name).split(' ')[0] === first)) { unsure.push(n); return; }
+      // Anyone not on the team yet is added, so the whole order goes in at once.
+      if (!id) { const p = { id: atId(), name: n.replace(/\s+/g, ' '), priorities: [], only: false }; a.people.push(p); id = p.id; added.push(p.name); }
+      if (!picked.includes(id)) picked.push(id);
+    });
     const rest = a.people.filter(p => !picked.includes(p.id));
-    a.people = [...picked.map(person), ...rest];
-    atOrderMsg = [unknown.length ? 'Not on the team (add them first): ' + unknown.join(', ') : '',
-                  rest.length ? 'Not in your list, so kept at the end: ' + rest.map(p => p.name).join(', ') : ''].filter(Boolean).join('. ');
-    if (!unknown.length) atOrderPaste = '';
+    if (picked.length) a.people = [...picked.map(person), ...rest];
+    let lastMsg = '';
+    if (lastName) {
+      const id = atMatchNames(lastName, a.people).ids[0];
+      if (id) a.lastAssigned = id; else lastMsg = 'Last assigned "' + lastName + '" is not on the team';
+    }
+    atOrderMsg = [unsure.length ? 'More than one person has this first name, so add the initial (for example Carla P.) and paste again: ' + unsure.join(', ') : '',
+                  added.length ? 'Added to the team (set their priorities under Team & priorities): ' + added.join(', ') : '',
+                  picked.length && rest.length ? 'Not in your list, so kept at the end: ' + rest.map(p => p.name).join(', ') : '',
+                  lastMsg].filter(Boolean).join('. ');
+    atOrderPaste = unsure.length ? String(atOrderPaste) : '';
     save();
-    showToast('Team order updated');
+    showToast('Team order updated' + (lastName && !lastMsg ? ', last assigned set' : ''));
   };
 
   const outPaste = document.getElementById('at-out-paste');
@@ -7665,7 +7733,7 @@ function attachAtSplitHandlers(){
   if (load) load.onclick = () => {
     const parsed = atParse(atPaste);
     if (!parsed.rows.length) { showToast('Paste the rows first'); return; }
-    a.batch = Object.assign(parsed, { overrides: {} });
+    a.batch = Object.assign(parsed, { overrides: {}, startAfter: a.lastAssigned });
     atPaste = ''; save();
   };
   const clear = document.querySelector('[data-at-clear]');
