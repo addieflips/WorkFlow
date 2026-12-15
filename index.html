@@ -1324,6 +1324,7 @@ const NAV_ITEMS = [
   { key:'members',   label:'Members',      ic:'idcard'   },
   { key:'orphans',   label:'Orphans',      ic:'globe'    },
   { key:'atsplit',   label:'AT Split',     ic:'users'    },
+  { key:'atdays',    label:'AT Days',      ic:'calendar' },
   { key:'calendar',  label:'Calendar',     ic:'calendar' },
   { key:'tools',     label:'Tools',        ic:'wand'     },
   { key:'dashboard', label:'Dashboard',    ic:'chart'    },
@@ -1428,6 +1429,7 @@ function mainBody(){
   if (view === 'members') return viewMembers();
   if (view === 'orphans') return viewOrphans();
   if (view === 'atsplit') return viewAtSplit();
+  if (view === 'atdays') return viewAtDays();
   if (view === 'roles') return viewRoles();
   if (view === 'sender') return viewSender();
   if (view === 'generate') return viewGenerate();
@@ -7078,6 +7080,7 @@ function attachHandlers(){
 
   attachOrphanHandlers();
   attachAtSplitHandlers();
+  attachAtDaysHandlers();
 }
 
 // ---------------- AT Split ----------------
@@ -7765,6 +7768,491 @@ function attachAtSplitHandlers(){
     }
     navigator.clipboard.writeText(text).then(() => showToast(kind === 'names' ? 'Names copied' : 'Table copied'));
   });
+}
+
+// ---------------- AT Days ----------------
+// One person splits the ATs each workday. The schedule keeps everyone as even
+// as it can and gives breaks between turns:
+//   never      two days in a row (the 4th and the 5th), unless nobody else is in
+//   never      three times in one week
+//   try not to have only one day between turns (the 4th and the 6th)
+//   try not to have anyone twice in a week
+//   try not to give Addie or Nancy a Friday; if one has to, Addie before Nancy
+// Days off: weekends, the holidays below, and any day you close by hand.
+
+const ATD_PEOPLE_SEED = [
+  { name: 'Daniel',  friday: 0 },   // 0 Fridays are fine, 1 avoid, 2 avoid most
+  { name: 'Addie',   friday: 1 },
+  { name: 'Nancy',   friday: 2 },
+  { name: 'Claudia', friday: 0 },
+  { name: 'Irina',   friday: 0 },
+];
+// How much each kind of break in the rules counts against a schedule.
+const ATD_COST = { inARow: 1000, threeInWeek: 1000, oneDayBetween: 40, twiceInWeek: 15, friday: [0, 12, 25], uneven: 30, out: 1e6 };
+
+let atdMonth = '';          // 'YYYY-MM' on screen
+let atdTeamOpen = false;
+let atdNewPerson = '';
+let atdRange = { id: '', from: '', to: '' };
+
+function atdData(){
+  if (!state.atDays || typeof state.atDays !== 'object') state.atDays = {};
+  const a = state.atDays;
+  if (!Array.isArray(a.people)) a.people = ATD_PEOPLE_SEED.map(p => Object.assign({ id: atId() }, p));
+  if (!a.out || typeof a.out !== 'object') a.out = {};        // date -> [person ids]
+  if (!a.closed || typeof a.closed !== 'object') a.closed = {}; // date -> true closed / false open on a holiday
+  if (!a.sched || typeof a.sched !== 'object') a.sched = {};    // date -> { id, hand }
+  return a;
+}
+
+// Dates as 'YYYY-MM-DD', counted in whole days so weekends and gaps are simple.
+function atdNum(k){ return Date.UTC(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10)) / 864e5; }
+function atdKey(n){ const d = new Date(n * 864e5); return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0'); }
+function atdWeekday(k){ return (atdNum(k) + 4) % 7; }          // 0 Sunday ... 5 Friday
+function atdWeek(k){ return Math.floor((atdNum(k) + 3) / 7); }  // weeks start on Monday
+function atdLabel(k, long){
+  return new Date(atdNum(k) * 864e5).toLocaleDateString(undefined, Object.assign({ timeZone: 'UTC', month: 'short', day: 'numeric' }, long ? { weekday: 'short' } : {}));
+}
+
+// Holidays we don't work. One on a Saturday is taken the Friday before, one on a Sunday the Monday after.
+function atdHolidays(year){
+  const out = {};
+  const nth = (m, wd, n) => { let d = Date.UTC(year, m, 1) / 864e5; while ((d + 4) % 7 !== wd) d++; return d + 7 * (n - 1); };
+  const last = (m, wd) => { let d = Date.UTC(year, m + 1, 0) / 864e5; while ((d + 4) % 7 !== wd) d--; return d; };
+  const observed = n => { const wd = (n + 4) % 7; return wd === 6 ? n - 1 : wd === 0 ? n + 1 : n; };
+  const add = (n, name) => { out[atdKey(n)] = name; };
+  add(observed(Date.UTC(year, 0, 1) / 864e5), "New Year's Day");
+  add(observed(Date.UTC(year + 1, 0, 1) / 864e5), "New Year's Day");   // can land on Dec 31
+  add(nth(0, 1, 3), 'Martin Luther King Jr. Day');
+  add(last(4, 1), 'Memorial Day');
+  add(nth(8, 1, 1), 'Labor Day');
+  add(nth(10, 4, 4), 'Thanksgiving');
+  const xmas = observed(Date.UTC(year, 11, 25) / 864e5);
+  let eve = Date.UTC(year, 11, 24) / 864e5;
+  if (eve >= xmas) eve = xmas - 1;                                     // Christmas taken on the 24th: Eve the day before
+  if ((eve + 4) % 7 === 0) eve -= 2; else if ((eve + 4) % 7 === 6) eve -= 1;
+  add(eve, 'Christmas Eve');
+  add(xmas, 'Christmas');
+  // Only keep the ones in this year (New Year's observed on Dec 31 belongs here too).
+  Object.keys(out).forEach(k => { if (+k.slice(0, 4) !== year) delete out[k]; });
+  return out;
+}
+function atdHoliday(k){ return atdHolidays(+k.slice(0, 4))[k] || ''; }
+// A day someone has to split ATs: a weekday that isn't a holiday or closed by hand.
+function atdIsWorkday(k){
+  const wd = atdWeekday(k);
+  if (wd === 0 || wd === 6) return false;
+  const a = atdData();
+  if (a.closed[k] === true) return false;
+  if (a.closed[k] === false) return true;
+  return !atdHoliday(k);
+}
+function atdMonthDays(month){
+  const [y, m] = month.split('-').map(Number);
+  const first = Date.UTC(y, m - 1, 1) / 864e5, end = Date.UTC(y, m, 1) / 864e5;
+  const out = [];
+  for (let n = first; n < end; n++) out.push(atdKey(n));
+  return out;
+}
+
+// How far a schedule is from the rules. Pure, so it can be tested.
+//   days:    the days being planned, in order
+//   pick:    { date: personId } for those days ('' = nobody)
+//   people:  [{ id, friday }]
+//   out:     { date: [ids] }
+//   context: { date: personId } already set just before or after, for the gaps and weekly counts
+function atdCost(days, pick, people, out, context){
+  const C = ATD_COST;
+  let total = 0;
+  const dates = {};   // person -> [day numbers]
+  const weeks = {};   // person|week -> count
+  const add = (k, id) => {
+    if (!id) return;
+    (dates[id] = dates[id] || []).push(atdNum(k));
+    const w = id + '|' + atdWeek(k);
+    weeks[w] = (weeks[w] || 0) + 1;
+  };
+  Object.keys(context || {}).forEach(k => add(k, context[k]));
+  const fri = {}; people.forEach(p => fri[p.id] = p.friday || 0);
+  const counts = {}; people.forEach(p => counts[p.id] = 0);
+  let filled = 0;
+  days.forEach(k => {
+    const id = pick[k];
+    if (!id) return;
+    add(k, id); filled++;
+    if (counts[id] !== undefined) counts[id]++;
+    if ((out[k] || []).includes(id)) total += C.out;
+    if (atdWeekday(k) === 5) total += C.friday[fri[id] || 0] || 0;
+  });
+  Object.values(dates).forEach(ns => {
+    ns.sort((x, y) => x - y);
+    for (let i = 1; i < ns.length; i++) {
+      const gap = ns[i] - ns[i - 1];
+      if (gap <= 1) total += C.inARow; else if (gap === 2) total += C.oneDayBetween;
+    }
+  });
+  Object.values(weeks).forEach(n => { if (n >= 3) total += C.threeInWeek * (n - 2); else if (n === 2) total += C.twiceInWeek; });
+  const mean = people.length ? filled / people.length : 0;
+  people.forEach(p => { const d = counts[p.id] - mean; total += C.uneven * d * d; });
+  return total;
+}
+
+// Makes the schedule: tries many starting points, improves each one a person
+// at a time and by swapping two days, and keeps the best.
+//   fixed: { date: personId } picked by hand (or already past): kept as they are
+// Returns { date: personId }, with '' where everyone is out.
+function atdSolve(days, people, out, fixed, context, opts){
+  const o = Object.assign({ tries: 40, rnd: Math.random }, opts || {});
+  const ids = people.map(p => p.id);
+  const free = days.filter(k => !fixed[k]);
+  const cand = {};
+  free.forEach(k => { cand[k] = ids.filter(id => !(out[k] || []).includes(id)); });
+  const cost = pick => atdCost(days, pick, people, out, context);
+  let best = null, bestCost = Infinity;
+  for (let t = 0; t < o.tries; t++) {
+    const pick = {};
+    days.forEach(k => pick[k] = fixed[k] || '');
+    // Build it day by day, taking whoever fits best so far (ties broken at random).
+    free.forEach(k => {
+      let choice = '', low = Infinity;
+      cand[k].forEach(id => {
+        pick[k] = id;
+        const c = cost(pick) + o.rnd() * 5;
+        if (c < low) { low = c; choice = id; }
+      });
+      pick[k] = choice;
+    });
+    // Then improve it until no single change or swap helps.
+    let c = cost(pick);
+    for (let changed = true, guard = 0; changed && guard < 50; guard++) {
+      changed = false;
+      free.forEach(k => {
+        cand[k].forEach(id => {
+          if (id === pick[k]) return;
+          const keep = pick[k];
+          pick[k] = id;
+          const n = cost(pick);
+          if (n < c) { c = n; changed = true; } else pick[k] = keep;
+        });
+      });
+      for (let i = 0; i < free.length; i++) for (let j = i + 1; j < free.length; j++) {
+        const x = free[i], y = free[j];
+        if (pick[x] === pick[y] || !cand[x].includes(pick[y]) || !cand[y].includes(pick[x])) continue;
+        [pick[x], pick[y]] = [pick[y], pick[x]];
+        const n = cost(pick);
+        if (n < c) { c = n; changed = true; } else [pick[x], pick[y]] = [pick[y], pick[x]];
+      }
+    }
+    if (c < bestCost) { bestCost = c; best = Object.assign({}, pick); }
+  }
+  return best || {};
+}
+
+// What in a schedule goes against the rules, in words, for the days of one month.
+function atdNotes(days, sched, people, out){
+  const nameOf = id => (people.find(p => p.id === id) || {}).name || 'Someone';
+  const inMonth = new Set(days);
+  const bad = [], soft = [];
+  const byPerson = {};
+  Object.keys(sched).sort().forEach(k => { const id = sched[k] && sched[k].id; if (id) (byPerson[id] = byPerson[id] || []).push(k); });
+  days.forEach(k => {
+    if (!atdIsWorkday(k)) return;
+    const id = sched[k] && sched[k].id;
+    if (!id) return;
+    if ((out[k] || []).includes(id)) bad.push(nameOf(id) + ' is on ' + atdLabel(k, true) + ' but marked out');
+    const p = people.find(x => x.id === id);
+    if (atdWeekday(k) === 5 && p && p.friday) soft.push(nameOf(id) + ' has a Friday (' + atdLabel(k) + ')');
+  });
+  Object.keys(byPerson).forEach(id => {
+    const ks = byPerson[id];
+    for (let i = 1; i < ks.length; i++) {
+      if (!inMonth.has(ks[i]) && !inMonth.has(ks[i - 1])) continue;
+      const gap = atdNum(ks[i]) - atdNum(ks[i - 1]);
+      if (gap === 1) bad.push(nameOf(id) + ' two days in a row: ' + atdLabel(ks[i - 1]) + ' and ' + atdLabel(ks[i]));
+      else if (gap === 2) soft.push(nameOf(id) + ' has only one day between: ' + atdLabel(ks[i - 1]) + ' and ' + atdLabel(ks[i]));
+    }
+    const weeks = {};
+    ks.forEach(k => { const w = atdWeek(k); (weeks[w] = weeks[w] || []).push(k); });
+    Object.values(weeks).forEach(list => {
+      if (!list.some(k => inMonth.has(k))) return;
+      if (list.length >= 3) bad.push(nameOf(id) + ' ' + list.length + ' times in the week of ' + atdLabel(list[0]));
+      else if (list.length === 2) soft.push(nameOf(id) + ' twice in the week of ' + atdLabel(list[0]));
+    });
+  });
+  return { bad, soft };
+}
+
+function atdMakeSchedule(){
+  const a = atdData();
+  const days = atdMonthDays(atdMonth).filter(atdIsWorkday);
+  if (!days.length) { showToast('No workdays this month'); return; }
+  if (!a.people.length) { showToast('Add the team first'); return; }
+  const today = todayKey();
+  const fixed = {}, context = {};
+  // Hand picks stay, and so do days already gone by.
+  days.forEach(k => { const s = a.sched[k]; if (s && s.id && (s.hand || k < today)) fixed[k] = s.id; });
+  // Turns a week either side of the month count for the gaps and the weekly limit.
+  const lo = atdNum(days[0]) - 7, hi = atdNum(days[days.length - 1]) + 7;
+  Object.keys(a.sched).forEach(k => {
+    const n = atdNum(k);
+    if (n >= lo && n <= hi && !days.includes(k) && a.sched[k] && a.sched[k].id && atdIsWorkday(k)) context[k] = a.sched[k].id;
+  });
+  const before = JSON.parse(JSON.stringify(a.sched));
+  const pick = atdSolve(days, a.people, a.out, fixed, context);
+  days.forEach(k => {
+    if (fixed[k]) return;
+    if (pick[k]) a.sched[k] = { id: pick[k], hand: false }; else delete a.sched[k];
+  });
+  saveState(); render();
+  showToast('Schedule made', () => { atdData().sched = before; saveState(); render(); });
+}
+
+function viewAtDays(){
+  const a = atdData();
+  if (!atdMonth) atdMonth = todayKey().slice(0, 7);
+  const monthDays = atdMonthDays(atdMonth);
+  const work = monthDays.filter(atdIsWorkday);
+  const nameOf = id => (a.people.find(p => p.id === id) || {}).name || '';
+  const [y, m] = atdMonth.split('-').map(Number);
+  const title = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(undefined, { timeZone: 'UTC', month: 'long', year: 'numeric' });
+  const scheduled = work.filter(k => a.sched[k] && a.sched[k].id);
+  const notes = atdNotes(monthDays, a.sched, a.people, a.out);
+  const counts = {}, fridays = {}, outDays = {};
+  a.people.forEach(p => { counts[p.id] = 0; fridays[p.id] = 0; outDays[p.id] = 0; });
+  work.forEach(k => {
+    const id = a.sched[k] && a.sched[k].id;
+    if (id && counts[id] !== undefined) { counts[id]++; if (atdWeekday(k) === 5) fridays[id]++; }
+    (a.out[k] || []).forEach(o => { if (outDays[o] !== undefined) outDays[o]++; });
+  });
+  const unfilled = work.filter(k => !(a.sched[k] && a.sched[k].id));
+
+  // Calendar rows, Monday to Friday.
+  const weeks = [];
+  monthDays.forEach(k => {
+    const wd = atdWeekday(k);
+    if (wd === 0 || wd === 6) return;
+    if (!weeks.length || wd === 1 || weeks[weeks.length - 1].week !== atdWeek(k)) weeks.push({ week: atdWeek(k), days: Array(5).fill(null) });
+    weeks[weeks.length - 1].days[wd - 1] = k;
+  });
+  const cell = k => {
+    if (!k) return '<td class="atd-cell atd-empty"></td>';
+    const hol = atdHoliday(k);
+    const open = atdIsWorkday(k);
+    const s = a.sched[k];
+    const outIds = a.out[k] || [];
+    const today = k === todayKey();
+    if (!open) return `<td class="atd-cell atd-closed">
+        <div class="atd-day"><b>${+k.slice(8)}</b>${today ? ' <span class="orph-pill">today</span>' : ''}</div>
+        <div class="atd-hol">${escapeHtml(hol || 'Closed')}</div>
+        <button data-atd-close="${k}" class="link-btn" style="font-size:11.5px;">${hol ? 'We work this day' : 'Open this day'}</button>
+      </td>`;
+    const wrong = s && s.id && outIds.includes(s.id);
+    return `<td class="atd-cell${wrong ? ' atd-wrong' : ''}">
+      <div class="atd-day"><b>${+k.slice(8)}</b>${today ? ' <span class="orph-pill">today</span>' : ''}${hol ? ` <span class="subtle" style="font-size:11px;">${escapeHtml(hol)}</span>` : ''}
+        <button data-atd-close="${k}" class="icon-btn" title="Close this day (nobody splits)" style="margin-left:auto; padding:2px;">${icon('close', 12)}</button></div>
+      <select data-atd-pick="${k}" class="orph-pick atd-pick${s && s.id ? ' atd-set' : ''}" title="${s && s.hand ? 'Picked by hand: kept when you make the schedule again' : 'Who splits the ATs'}">
+        <option value="">—</option>
+        ${a.people.map(p => `<option value="${p.id}" ${s && s.id === p.id ? 'selected' : ''}>${escapeHtml(p.name)}${outIds.includes(p.id) ? ' (out)' : ''}</option>`).join('')}
+      </select>${s && s.hand ? ` <a href="#" data-atd-unpin="${k}" class="atd-pin" title="Picked by hand. Click to let the schedule choose.">${icon('pin', 11)}</a>` : ''}
+      <div class="atd-chips">${a.people.map(p => {
+        const isOut = outIds.includes(p.id);
+        return `<button data-atd-out="${k}|${p.id}" class="atd-chip${isOut ? ' atd-out' : ''}" title="${isOut ? escapeAttr(p.name) + ' is out: tap to bring back' : 'Tap if ' + escapeAttr(p.name) + ' is out'}">${escapeHtml(p.name)}</button>`;
+      }).join('')}</div>
+    </td>`;
+  };
+
+  return `
+    <style>
+      .atd-cal{ width:100%; border-collapse:separate; border-spacing:6px; table-layout:fixed; }
+      .atd-cal th{ font-size:12px; color:var(--muted, #777); font-weight:600; text-align:left; padding:0 4px; }
+      .atd-cell{ vertical-align:top; background:var(--card, #fff); border:1px solid var(--border, #e5e5e5); border-radius:10px; padding:7px; min-height:96px; }
+      .atd-empty{ background:transparent; border:none; }
+      .atd-closed{ background:#f4f4f4; color:#888; }
+      .atd-wrong{ border-color:#E0A2A2; background:#FDF1F1; }
+      .atd-day{ display:flex; align-items:center; gap:4px; font-size:13px; margin-bottom:5px; }
+      .atd-hol{ font-size:12px; margin:4px 0; }
+      .atd-pick{ width:100%; max-width:calc(100% - 18px); font-size:13px; }
+      .atd-set{ font-weight:600; }
+      .atd-pin{ color:var(--primary-dark, #555); }
+      .atd-chips{ display:flex; flex-wrap:wrap; gap:3px; margin-top:6px; }
+      .atd-chip{ font-size:11px; padding:1px 6px; border-radius:999px; border:1px solid var(--border, #ddd); background:transparent; color:var(--muted, #777); cursor:pointer; }
+      .atd-out{ background:#FBE3E3; border-color:#E9B4B4; color:#9B2C2C; text-decoration:line-through; }
+      @media (max-width: 760px){ .atd-cal{ border-spacing:3px; } .atd-cell{ padding:4px; } }
+    </style>
+    <div class="page-header">
+      <div>
+        <div class="page-title">AT Days</div>
+        <div class="subtle">Who splits the ATs each workday · even across the team, with breaks between turns</div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button data-atd-team class="btn btn-ghost" style="padding:8px 14px;">${icon('users', 15)} ${atdTeamOpen ? 'Hide team' : 'Team'}</button>
+      </div>
+    </div>
+
+    ${atdTeamOpen ? `
+      <div class="card" style="margin-bottom:16px;">
+        <label class="section">Team</label>
+        <div class="hint" style="margin:0 0 10px;"><b>Fridays</b>: <b>Avoid</b> means only when it has to be; <b>Avoid most</b> comes after that (Addie before Nancy).</div>
+        <div class="orph-table-wrap"><table class="orph-table">
+          <thead><tr><th>Name</th><th>Fridays</th><th></th></tr></thead>
+          <tbody>${a.people.map(p => `<tr>
+            <td><input data-atd-pname="${p.id}" value="${escapeAttr(p.name)}" style="width:170px; padding:4px 8px; font-size:13px;" /></td>
+            <td><select data-atd-pfri="${p.id}" class="orph-pick">
+              ${['Fine', 'Avoid', 'Avoid most'].map((l, i) => `<option value="${i}" ${(p.friday || 0) === i ? 'selected' : ''}>${l}</option>`).join('')}
+            </select></td>
+            <td><button data-atd-pdel="${p.id}" class="icon-btn danger" title="Remove ${escapeAttr(p.name)}">${icon('trash', 14)}</button></td>
+          </tr>`).join('')}</tbody>
+        </table></div>
+        <div style="display:flex; gap:8px; margin-top:10px;">
+          <input id="atd-new-person" value="${escapeAttr(atdNewPerson)}" placeholder="New person's name" style="width:220px; padding:6px 10px; font-size:13px;" />
+          <button data-atd-padd class="btn btn-primary" style="padding:6px 12px; font-size:13px;">${icon('plus', 13)} Add</button>
+        </div>
+      </div>` : ''}
+
+    ${a.people.length < 5 ? `<div class="orph-geo" style="margin-bottom:16px;">${a.people.length} on the team so far. Add everyone who splits ATs under <b>Team</b>.</div>` : ''}
+
+    <div class="card" style="margin-bottom:16px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:6px;">
+        <div style="display:flex; align-items:center; gap:6px;">
+          <button data-atd-month="-1" class="icon-btn" title="Previous month">${icon('chevronLeft', 16)}</button>
+          <label class="section" style="margin:0; min-width:150px; text-align:center;">${escapeHtml(title)}</label>
+          <button data-atd-month="1" class="icon-btn" title="Next month">${icon('chevronRight', 16)}</button>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          ${scheduled.length ? `<button data-atd-copy class="btn btn-ghost" style="padding:7px 12px;">${icon('copy', 14)} Copy schedule</button>
+          <button data-atd-clear class="btn btn-ghost" style="padding:7px 12px;">${icon('trash', 14)} Clear</button>` : ''}
+          <button data-atd-make class="btn btn-primary" style="padding:8px 16px;">${scheduled.length ? 'Make it again' : 'Make schedule'}</button>
+        </div>
+      </div>
+      <div class="hint" style="margin:0 0 6px;">Tap a name under a day to mark them out that day. Then <b>Make schedule</b>. Change anyone with the dropdown: your pick is pinned and kept if you make it again. ${work.length} workdays this month.</div>
+      <div class="orph-table-wrap"><table class="atd-cal">
+        <thead><tr>${['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map(d => `<th>${d}</th>`).join('')}</tr></thead>
+        <tbody>${weeks.map(w => `<tr>${w.days.map(cell).join('')}</tr>`).join('')}</tbody>
+      </table></div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; font-size:13px;">
+        <span>Out for a stretch:</span>
+        <select data-atd-range-id class="orph-pick">
+          <option value="">Who</option>
+          ${a.people.map(p => `<option value="${p.id}" ${atdRange.id === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
+        </select>
+        <input type="date" data-atd-range-from value="${escapeAttr(atdRange.from)}" style="padding:4px 8px; font-size:13px; width:auto;" />
+        <span>to</span>
+        <input type="date" data-atd-range-to value="${escapeAttr(atdRange.to)}" style="padding:4px 8px; font-size:13px; width:auto;" />
+        <button data-atd-range-out class="btn btn-ghost" style="padding:5px 11px; font-size:12.5px;">Mark out</button>
+        <button data-atd-range-in class="link-btn">Mark back in</button>
+      </div>
+    </div>
+
+    ${scheduled.length ? `
+      <div class="card" style="margin-bottom:16px;">
+        <label class="section">How it came out</label>
+        ${unfilled.length ? `<div class="orph-geo">${unfilled.length === 1 ? 'One day has' : unfilled.length + ' days have'} nobody: ${unfilled.map(k => atdLabel(k, true)).join(', ')}. ${unfilled.some(k => a.people.every(p => (a.out[k] || []).includes(p.id))) ? 'Everyone is out on some of these.' : ''}</div>` : ''}
+        <div class="orph-table-wrap"><table class="orph-table">
+          <thead><tr><th>Name</th><th>Days</th><th>Fridays</th><th>Out</th></tr></thead>
+          <tbody>${a.people.map(p => `<tr><td><b>${escapeHtml(p.name)}</b></td><td>${counts[p.id]}</td><td>${fridays[p.id]}</td><td>${outDays[p.id] ? outDays[p.id] + ' day' + (outDays[p.id] === 1 ? '' : 's') : '<span class="subtle">—</span>'}</td></tr>`).join('')}</tbody>
+        </table></div>
+        ${notes.bad.length ? `<div style="margin-top:10px;"><b style="color:#9B2C2C; font-size:13px;">Breaks a rule</b><ul style="margin:4px 0 0 18px; font-size:13px;">${notes.bad.map(t => `<li>${escapeHtml(t)}</li>`).join('')}</ul></div>` : ''}
+        ${notes.soft.length ? `<div style="margin-top:10px;"><b style="font-size:13px;">Couldn't be avoided</b><ul style="margin:4px 0 0 18px; font-size:13px;" class="subtle">${notes.soft.map(t => `<li>${escapeHtml(t)}</li>`).join('')}</ul></div>` : ''}
+        ${!notes.bad.length && !notes.soft.length ? '<div class="hint" style="margin-top:8px;">Every rule kept: nobody twice in a week, at least two days between turns, no Fridays for Addie or Nancy.</div>' : ''}
+      </div>` : ''}
+  `;
+}
+
+function attachAtDaysHandlers(){
+  if (view !== 'atdays') return;
+  const a = atdData();
+  const all = (sel, fn) => document.querySelectorAll(sel).forEach(fn);
+  const save = () => { saveState(); render(); };
+
+  all('[data-atd-team]', el => el.onclick = () => { atdTeamOpen = !atdTeamOpen; render(); });
+  all('[data-atd-month]', el => el.onclick = () => {
+    const [y, m] = atdMonth.split('-').map(Number);
+    const d = new Date(Date.UTC(y, m - 1 + Number(el.getAttribute('data-atd-month')), 1));
+    atdMonth = d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0');
+    render();
+  });
+
+  // Team
+  all('[data-atd-pname]', el => el.onchange = () => {
+    const p = a.people.find(x => x.id === el.getAttribute('data-atd-pname'));
+    if (p && el.value.trim()) { p.name = el.value.trim(); save(); } else render();
+  });
+  all('[data-atd-pfri]', el => el.onchange = () => { const p = a.people.find(x => x.id === el.getAttribute('data-atd-pfri')); if (p) { p.friday = Number(el.value); save(); } });
+  all('[data-atd-pdel]', el => el.onclick = () => {
+    const before = JSON.parse(JSON.stringify(a.people));
+    a.people = a.people.filter(p => p.id !== el.getAttribute('data-atd-pdel'));
+    save();
+    showToast('Removed', () => { atdData().people = before; saveState(); render(); });
+  });
+  const newIn = document.getElementById('atd-new-person');
+  const addPerson = () => {
+    const name = atdNewPerson.trim();
+    if (!name) { showToast('Type a name first'); return; }
+    if (a.people.some(p => atNameKey(p.name) === atNameKey(name))) { showToast(name + ' is already on the team'); return; }
+    a.people.push({ id: atId(), name, friday: 0 });
+    atdNewPerson = ''; save();
+  };
+  if (newIn) { newIn.oninput = () => { atdNewPerson = newIn.value; }; newIn.onkeydown = e => { if (e.key === 'Enter') addPerson(); }; }
+  const addBtn = document.querySelector('[data-atd-padd]');
+  if (addBtn) addBtn.onclick = addPerson;
+
+  // Calendar
+  all('[data-atd-out]', el => el.onclick = () => {
+    const [k, id] = el.getAttribute('data-atd-out').split('|');
+    const list = a.out[k] || [];
+    a.out[k] = list.includes(id) ? list.filter(x => x !== id) : [...list, id];
+    if (!a.out[k].length) delete a.out[k];
+    save();
+  });
+  all('[data-atd-close]', el => el.onclick = () => {
+    const k = el.getAttribute('data-atd-close');
+    const hol = !!atdHoliday(k);
+    if (atdIsWorkday(k)) { if (hol) delete a.closed[k]; else a.closed[k] = true; delete a.sched[k]; }
+    else { if (hol) a.closed[k] = false; else delete a.closed[k]; }
+    save();
+  });
+  all('[data-atd-pick]', el => el.onchange = () => {
+    const k = el.getAttribute('data-atd-pick');
+    if (el.value) a.sched[k] = { id: el.value, hand: true }; else delete a.sched[k];
+    save();
+  });
+  all('[data-atd-unpin]', el => el.onclick = e => { e.preventDefault(); const s = a.sched[el.getAttribute('data-atd-unpin')]; if (s) { s.hand = false; save(); } });
+  all('[data-atd-make]', el => el.onclick = atdMakeSchedule);
+  all('[data-atd-clear]', el => el.onclick = () => {
+    const before = JSON.parse(JSON.stringify(a.sched));
+    atdMonthDays(atdMonth).forEach(k => { delete a.sched[k]; });
+    save();
+    showToast('Cleared', () => { atdData().sched = before; saveState(); render(); });
+  });
+  all('[data-atd-copy]', el => el.onclick = () => {
+    const nameOf = id => (a.people.find(p => p.id === id) || {}).name || '';
+    const text = atdMonthDays(atdMonth).filter(atdIsWorkday)
+      .map(k => atdLabel(k, true) + '\t' + nameOf(a.sched[k] && a.sched[k].id)).join('\n');
+    navigator.clipboard.writeText(text).then(() => showToast('Schedule copied'));
+  });
+
+  // Out for a stretch
+  const rid = document.querySelector('[data-atd-range-id]');
+  if (rid) rid.onchange = () => { atdRange.id = rid.value; };
+  const rfrom = document.querySelector('[data-atd-range-from]');
+  if (rfrom) rfrom.onchange = () => { atdRange.from = rfrom.value; if (!atdRange.to || atdRange.to < rfrom.value) { atdRange.to = rfrom.value; render(); } };
+  const rto = document.querySelector('[data-atd-range-to]');
+  if (rto) rto.onchange = () => { atdRange.to = rto.value; };
+  const markRange = isOut => {
+    const { id, from, to } = atdRange;
+    if (!id || !from) { showToast('Pick who and the first day'); return; }
+    const end = to && to >= from ? to : from;
+    let n = 0;
+    for (let d = atdNum(from); d <= atdNum(end); d++) {
+      const k = atdKey(d), list = a.out[k] || [];
+      if (isOut && !list.includes(id)) { a.out[k] = [...list, id]; n++; }
+      if (!isOut && list.includes(id)) { a.out[k] = list.filter(x => x !== id); if (!a.out[k].length) delete a.out[k]; n++; }
+    }
+    save();
+    showToast(((a.people.find(p => p.id === id) || {}).name || '') + (isOut ? ' marked out' : ' marked back in') + (from === end ? ' on ' + atdLabel(from) : ' ' + atdLabel(from) + ' to ' + atdLabel(end)));
+  };
+  all('[data-atd-range-out]', el => el.onclick = () => markRange(true));
+  all('[data-atd-range-in]', el => el.onclick = () => markRange(false));
 }
 
 // ---------------- orphan placement ----------------
