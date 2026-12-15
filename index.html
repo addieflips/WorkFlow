@@ -7779,6 +7779,7 @@ function attachAtSplitHandlers(){
 //   try not to have anyone twice in a week
 //   try not to give Addie or Nancy a Friday; if one has to, Addie before Nancy
 //   try harder still not to have Irina twice in a week
+//   try not to give anyone their first day back after being out
 // Days off: weekends, the holidays below, and any day you close by hand.
 
 const ATD_PEOPLE_SEED = [
@@ -7789,7 +7790,7 @@ const ATD_PEOPLE_SEED = [
   { name: 'Irina',   friday: 0, twice: 1 },   // twice: 1 = try harder not to go twice in a week
 ];
 // How much each kind of break in the rules counts against a schedule.
-const ATD_COST = { inARow: 1000, threeInWeek: 1000, oneDayBetween: 40, twiceInWeek: 15, twiceAvoid: 45, friday: [0, 12, 25], uneven: 30, out: 1e6 };
+const ATD_COST = { inARow: 1000, threeInWeek: 1000, oneDayBetween: 40, twiceInWeek: 15, twiceAvoid: 45, friday: [0, 12, 25], backDay: 60, uneven: 30, out: 1e6 };
 
 let atdMonth = '';          // 'YYYY-MM' on screen
 let atdTeamOpen = false;
@@ -7846,6 +7847,16 @@ function atdHolidays(year){
 }
 function atdHoliday(k){ return atdHolidays(+k.slice(0, 4))[k] || ''; }
 // A day someone has to split ATs: a weekday that isn't a holiday or closed by hand.
+// The workday before a day (skipping weekends, holidays and closed days).
+function atdPrevWorkday(k){
+  for (let n = atdNum(k) - 1, i = 0; i < 14; n--, i++) { const d = atdKey(n); if (atdIsWorkday(d)) return d; }
+  return '';
+}
+// True when the person was out the workday before, so this is their first day back.
+function atdBackDay(k, id, out){
+  const prev = atdPrevWorkday(k);
+  return !!prev && (out[prev] || []).includes(id);
+}
 function atdIsWorkday(k){
   const wd = atdWeekday(k);
   if (wd === 0 || wd === 6) return false;
@@ -7893,6 +7904,7 @@ function atdCost(days, pick, people, out, context, base){
     if (counts[id] !== undefined) counts[id]++;
     if ((out[k] || []).includes(id)) total += C.out;
     if (atdWeekday(k) === 5) total += C.friday[fri[id] || 0] || 0;
+    if (atdBackDay(k, id, out)) total += C.backDay;
   });
   Object.values(dates).forEach(ns => {
     ns.sort((x, y) => x - y);
@@ -7977,6 +7989,7 @@ function atdNotes(days, sched, people, out){
     if ((out[k] || []).includes(id)) bad.push(nameOf(id) + ' is on ' + atdLabel(k, true) + ' but marked out');
     const p = people.find(x => x.id === id);
     if (atdWeekday(k) === 5 && p && p.friday) soft.push(nameOf(id) + ' has a Friday (' + atdLabel(k) + ')');
+    if (atdBackDay(k, id, out)) soft.push(nameOf(id) + ' is on their first day back (' + atdLabel(k, true) + ')');
   });
   Object.keys(byPerson).forEach(id => {
     const ks = byPerson[id];
@@ -8218,7 +8231,7 @@ function viewAtDays(){
         </table></div>
         ${notes.bad.length ? `<div style="margin-top:10px;"><b style="color:#9B2C2C; font-size:13px;">Breaks a rule</b><ul style="margin:4px 0 0 18px; font-size:13px;">${notes.bad.map(t => `<li>${escapeHtml(t)}</li>`).join('')}</ul></div>` : ''}
         ${notes.soft.length ? `<div style="margin-top:10px;"><b style="font-size:13px;">Couldn't be avoided</b><ul style="margin:4px 0 0 18px; font-size:13px;" class="subtle">${notes.soft.map(t => `<li>${escapeHtml(t)}</li>`).join('')}</ul></div>` : ''}
-        ${!notes.bad.length && !notes.soft.length ? '<div class="hint" style="margin-top:8px;">Every rule kept: nobody twice in a week, at least two days between turns, no Fridays for Addie or Nancy.</div>' : ''}
+        ${!notes.bad.length && !notes.soft.length ? '<div class="hint" style="margin-top:8px;">Every rule kept: nobody twice in a week, at least two days between turns, no Fridays for Addie or Nancy, nobody on their first day back.</div>' : ''}
       </div>` : ''}
   `;
 }
