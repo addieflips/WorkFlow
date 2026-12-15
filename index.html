@@ -7795,6 +7795,7 @@ let atdMonth = '';          // 'YYYY-MM' on screen
 let atdTeamOpen = false;
 let atdNewPerson = '';
 let atdRange = { id: '', from: '', to: '' };
+let atdSpan = { from: '', to: '' };   // the days Make schedule fills, Copy copies and Clear clears
 
 function atdData(){
   if (!state.atDays || typeof state.atDays !== 'object') state.atDays = {};
@@ -7867,7 +7868,9 @@ function atdMonthDays(month){
 //   people:  [{ id, friday }]
 //   out:     { date: [ids] }
 //   context: { date: personId } already set just before or after, for the gaps and weekly counts
-function atdCost(days, pick, people, out, context){
+//   base:    { personId: turns } they already had around these days, so evenness carries
+//            over when you schedule a few days or weeks at a time
+function atdCost(days, pick, people, out, context, base){
   const C = ATD_COST;
   let total = 0;
   const dates = {};   // person -> [day numbers]
@@ -7880,8 +7883,9 @@ function atdCost(days, pick, people, out, context){
   };
   Object.keys(context || {}).forEach(k => add(k, context[k]));
   const fri = {}; people.forEach(p => fri[p.id] = p.friday || 0);
-  const counts = {}; people.forEach(p => counts[p.id] = 0);
+  const counts = {}; people.forEach(p => counts[p.id] = (base && base[p.id]) || 0);
   let filled = 0;
+  people.forEach(p => filled += counts[p.id]);
   days.forEach(k => {
     const id = pick[k];
     if (!id) return;
@@ -7918,7 +7922,7 @@ function atdSolve(days, people, out, fixed, context, opts){
   const free = days.filter(k => !fixed[k]);
   const cand = {};
   free.forEach(k => { cand[k] = ids.filter(id => !(out[k] || []).includes(id)); });
-  const cost = pick => atdCost(days, pick, people, out, context);
+  const cost = pick => atdCost(days, pick, people, out, context, o.base);
   let best = null, bestCost = Infinity;
   for (let t = 0; t < o.tries; t++) {
     const pick = {};
@@ -7993,10 +7997,32 @@ function atdNotes(days, sched, people, out){
   return { bad, soft };
 }
 
+// Picking the days to schedule. Monday of the week a day is in, and quick picks.
+function atdMonday(k){ return atdKey(atdNum(k) - (atdWeekday(k) + 6) % 7); }
+function atdSpanPreset(which){
+  const today = todayKey();
+  const mon = atdMonday(today);
+  if (which === 'week') return { from: today, to: atdKey(atdNum(mon) + 4) };
+  if (which === 'next') return { from: atdKey(atdNum(mon) + 7), to: atdKey(atdNum(mon) + 11) };
+  if (which === 'two') return { from: today, to: atdKey(atdNum(mon) + 11) };
+  const days = atdMonthDays(atdMonth);   // 'month': the month on screen
+  return { from: days[0], to: days[days.length - 1] };
+}
+function atdSpanDays(){
+  if (!atdSpan.from) atdSpan = atdSpanPreset('two');
+  if (!atdSpan.to || atdSpan.to < atdSpan.from) atdSpan.to = atdSpan.from;
+  const out = [];
+  for (let n = atdNum(atdSpan.from), end = atdNum(atdSpan.to); n <= end && out.length < 400; n++) out.push(atdKey(n));
+  return out;
+}
+function atdSpanLabel(){
+  return atdSpan.from === atdSpan.to ? atdLabel(atdSpan.from) : atdLabel(atdSpan.from) + ' to ' + atdLabel(atdSpan.to);
+}
+
 function atdMakeSchedule(){
   const a = atdData();
-  const days = atdMonthDays(atdMonth).filter(atdIsWorkday);
-  if (!days.length) { showToast('No workdays this month'); return; }
+  const days = atdSpanDays().filter(atdIsWorkday);
+  if (!days.length) { showToast('No workdays in ' + atdSpanLabel()); return; }
   if (!a.people.length) { showToast('Add the team first'); return; }
   const today = todayKey();
   const fixed = {}, context = {};
@@ -8008,14 +8034,21 @@ function atdMakeSchedule(){
     const n = atdNum(k);
     if (n >= lo && n <= hi && !days.includes(k) && a.sched[k] && a.sched[k].id && atdIsWorkday(k)) context[k] = a.sched[k].id;
   });
+  // Turns in the four weeks either side count toward keeping everyone even.
+  const base = {};
+  const blo = atdNum(days[0]) - 28, bhi = atdNum(days[days.length - 1]) + 28;
+  Object.keys(a.sched).forEach(k => {
+    const n = atdNum(k), id = a.sched[k] && a.sched[k].id;
+    if (id && n >= blo && n <= bhi && !days.includes(k) && atdIsWorkday(k)) base[id] = (base[id] || 0) + 1;
+  });
   const before = JSON.parse(JSON.stringify(a.sched));
-  const pick = atdSolve(days, a.people, a.out, fixed, context);
+  const pick = atdSolve(days, a.people, a.out, fixed, context, { base });
   days.forEach(k => {
     if (fixed[k]) return;
     if (pick[k]) a.sched[k] = { id: pick[k], hand: false }; else delete a.sched[k];
   });
   saveState(); render();
-  showToast('Schedule made', () => { atdData().sched = before; saveState(); render(); });
+  showToast('Schedule made for ' + atdSpanLabel(), () => { atdData().sched = before; saveState(); render(); });
 }
 
 function viewAtDays(){
@@ -8035,7 +8068,12 @@ function viewAtDays(){
     if (id && counts[id] !== undefined) { counts[id]++; if (atdWeekday(k) === 5) fridays[id]++; }
     (a.out[k] || []).forEach(o => { if (outDays[o] !== undefined) outDays[o]++; });
   });
-  const unfilled = work.filter(k => !(a.sched[k] && a.sched[k].id));
+  const spanDays = atdSpanDays();
+  const spanSet = new Set(spanDays);
+  const spanWork = spanDays.filter(atdIsWorkday);
+  const spanDone = spanWork.filter(k => a.sched[k] && a.sched[k].id);
+  // Only the days you picked to schedule count as missing someone.
+  const unfilled = spanDone.length ? spanWork.filter(k => !(a.sched[k] && a.sched[k].id)) : [];
 
   // Calendar rows, Monday to Friday.
   const weeks = [];
@@ -8052,13 +8090,14 @@ function viewAtDays(){
     const s = a.sched[k];
     const outIds = a.out[k] || [];
     const today = k === todayKey();
-    if (!open) return `<td class="atd-cell atd-closed">
+    const inSpan = spanSet.has(k) ? ' atd-inspan' : '';
+    if (!open) return `<td class="atd-cell atd-closed${inSpan}">
         <div class="atd-day"><b>${+k.slice(8)}</b>${today ? ' <span class="orph-pill">today</span>' : ''}</div>
         <div class="atd-hol">${escapeHtml(hol || 'Closed')}</div>
         <button data-atd-close="${k}" class="link-btn" style="font-size:11.5px;">${hol ? 'We work this day' : 'Open this day'}</button>
       </td>`;
     const wrong = s && s.id && outIds.includes(s.id);
-    return `<td class="atd-cell${wrong ? ' atd-wrong' : ''}">
+    return `<td class="atd-cell${wrong ? ' atd-wrong' : ''}${inSpan}">
       <div class="atd-day"><b>${+k.slice(8)}</b>${today ? ' <span class="orph-pill">today</span>' : ''}${hol ? ` <span class="subtle" style="font-size:11px;">${escapeHtml(hol)}</span>` : ''}
         <button data-atd-close="${k}" class="icon-btn" title="Close this day (nobody splits)" style="margin-left:auto; padding:2px;">${icon('close', 12)}</button></div>
       <select data-atd-pick="${k}" class="orph-pick atd-pick${s && s.id ? ' atd-set' : ''}" title="${s && s.hand ? 'Picked by hand: kept when you make the schedule again' : 'Who splits the ATs'}">
@@ -8078,6 +8117,8 @@ function viewAtDays(){
       .atd-cal th{ font-size:12px; color:var(--muted, #777); font-weight:600; text-align:left; padding:0 4px; }
       .atd-cell{ vertical-align:top; background:var(--card, #fff); border:1px solid var(--border, #e5e5e5); border-radius:10px; padding:7px; min-height:96px; }
       .atd-empty{ background:transparent; border:none; }
+      .atd-inspan{ box-shadow:0 0 0 2px var(--primary, #6b8afd); }
+      .atd-span{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13px; margin:0 0 10px; padding:8px 10px; border-radius:10px; background:var(--bg-soft, #f6f7fb); }
       .atd-closed{ background:#f4f4f4; color:#888; }
       .atd-wrong{ border-color:#E0A2A2; background:#FDF1F1; }
       .atd-day{ display:flex; align-items:center; gap:4px; font-size:13px; margin-bottom:5px; }
@@ -8133,12 +8174,22 @@ function viewAtDays(){
           <button data-atd-month="1" class="icon-btn" title="Next month">${icon('chevronRight', 16)}</button>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          ${scheduled.length ? `<button data-atd-copy class="btn btn-ghost" style="padding:7px 12px;">${icon('copy', 14)} Copy schedule</button>
+          ${spanDone.length ? `<button data-atd-copy class="btn btn-ghost" style="padding:7px 12px;">${icon('copy', 14)} Copy</button>
           <button data-atd-clear class="btn btn-ghost" style="padding:7px 12px;">${icon('trash', 14)} Clear</button>` : ''}
-          <button data-atd-make class="btn btn-primary" style="padding:8px 16px;">${scheduled.length ? 'Make it again' : 'Make schedule'}</button>
+          <button data-atd-make class="btn btn-primary" style="padding:8px 16px;">${spanDone.length ? 'Make it again' : 'Make schedule'}</button>
         </div>
       </div>
-      <div class="hint" style="margin:0 0 6px;">Tap a name under a day to mark them out that day. Then <b>Make schedule</b>. Change anyone with the dropdown: your pick is pinned and kept if you make it again. ${work.length} workdays this month.</div>
+      <div class="atd-span">
+        <b>Days to schedule:</b>
+        <input type="date" data-atd-span-from value="${escapeAttr(atdSpan.from)}" style="padding:4px 8px; font-size:13px; width:auto;" />
+        <span>to</span>
+        <input type="date" data-atd-span-to value="${escapeAttr(atdSpan.to)}" min="${escapeAttr(atdSpan.from)}" style="padding:4px 8px; font-size:13px; width:auto;" />
+        <span class="subtle">${spanWork.length} workday${spanWork.length === 1 ? '' : 's'}</span>
+        <span style="display:flex; gap:10px; flex-wrap:wrap; margin-left:auto;">
+          ${[['week', 'Rest of this week'], ['next', 'Next week'], ['two', 'Next 2 weeks'], ['month', 'This month']].map(([v, l]) => `<button data-atd-span="${v}" class="link-btn">${l}</button>`).join('')}
+        </span>
+      </div>
+      <div class="hint" style="margin:0 0 6px;">Pick the days to schedule (outlined below). Tap a name under a day to mark them out that day. Then <b>Make schedule</b>: only those days are filled, and turns already set around them count, so it stays even when you do a few days or weeks at a time. Change anyone with the dropdown: your pick is pinned and kept if you make it again. Copy and Clear work on the days you picked.</div>
       <div class="orph-table-wrap"><table class="atd-cal">
         <thead><tr>${['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map(d => `<th>${d}</th>`).join('')}</tr></thead>
         <tbody>${weeks.map(w => `<tr>${w.days.map(cell).join('')}</tr>`).join('')}</tbody>
@@ -8233,15 +8284,35 @@ function attachAtDaysHandlers(){
   });
   all('[data-atd-unpin]', el => el.onclick = e => { e.preventDefault(); const s = a.sched[el.getAttribute('data-atd-unpin')]; if (s) { s.hand = false; save(); } });
   all('[data-atd-make]', el => el.onclick = atdMakeSchedule);
+  // Days to schedule
+  const showMonthOf = k => { if (k) atdMonth = k.slice(0, 7); };
+  all('[data-atd-span]', el => el.onclick = () => {
+    atdSpan = atdSpanPreset(el.getAttribute('data-atd-span'));
+    showMonthOf(atdSpan.from); render();
+  });
+  const sfrom = document.querySelector('[data-atd-span-from]');
+  if (sfrom) sfrom.onchange = () => {
+    if (!sfrom.value) { render(); return; }
+    atdSpan.from = sfrom.value;
+    if (!atdSpan.to || atdSpan.to < atdSpan.from) atdSpan.to = atdSpan.from;
+    showMonthOf(atdSpan.from); render();
+  };
+  const sto = document.querySelector('[data-atd-span-to]');
+  if (sto) sto.onchange = () => {
+    if (!sto.value) { render(); return; }
+    atdSpan.to = sto.value < atdSpan.from ? atdSpan.from : sto.value;
+    render();
+  };
+
   all('[data-atd-clear]', el => el.onclick = () => {
     const before = JSON.parse(JSON.stringify(a.sched));
-    atdMonthDays(atdMonth).forEach(k => { delete a.sched[k]; });
+    atdSpanDays().forEach(k => { delete a.sched[k]; });
     save();
     showToast('Cleared', () => { atdData().sched = before; saveState(); render(); });
   });
   all('[data-atd-copy]', el => el.onclick = () => {
     const nameOf = id => (a.people.find(p => p.id === id) || {}).name || '';
-    const text = atdMonthDays(atdMonth).filter(atdIsWorkday)
+    const text = atdSpanDays().filter(atdIsWorkday)
       .map(k => atdLabel(k, true) + '\t' + nameOf(a.sched[k] && a.sched[k].id)).join('\n');
     navigator.clipboard.writeText(text).then(() => showToast('Schedule copied'));
   });
