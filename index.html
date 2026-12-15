@@ -7778,6 +7778,7 @@ function attachAtSplitHandlers(){
 //   try not to have only one day between turns (the 4th and the 6th)
 //   try not to have anyone twice in a week
 //   try not to give Addie or Nancy a Friday; if one has to, Addie before Nancy
+//   try harder still not to have Irina twice in a week
 // Days off: weekends, the holidays below, and any day you close by hand.
 
 const ATD_PEOPLE_SEED = [
@@ -7785,10 +7786,10 @@ const ATD_PEOPLE_SEED = [
   { name: 'Addie',   friday: 1 },
   { name: 'Nancy',   friday: 2 },
   { name: 'Claudia', friday: 0 },
-  { name: 'Irina',   friday: 0 },
+  { name: 'Irina',   friday: 0, twice: 1 },   // twice: 1 = try harder not to go twice in a week
 ];
 // How much each kind of break in the rules counts against a schedule.
-const ATD_COST = { inARow: 1000, threeInWeek: 1000, oneDayBetween: 40, twiceInWeek: 15, friday: [0, 12, 25], uneven: 30, out: 1e6 };
+const ATD_COST = { inARow: 1000, threeInWeek: 1000, oneDayBetween: 40, twiceInWeek: 15, twiceAvoid: 45, friday: [0, 12, 25], uneven: 30, out: 1e6 };
 
 let atdMonth = '';          // 'YYYY-MM' on screen
 let atdTeamOpen = false;
@@ -7802,6 +7803,11 @@ function atdData(){
   if (!a.out || typeof a.out !== 'object') a.out = {};        // date -> [person ids]
   if (!a.closed || typeof a.closed !== 'object') a.closed = {}; // date -> true closed / false open on a holiday
   if (!a.sched || typeof a.sched !== 'object') a.sched = {};    // date -> { id, hand }
+  // Irina avoids twice a week. Teams saved before that setting existed get it once.
+  if (!a.twiceSeeded) {
+    a.people.forEach(p => { if (atNameKey(p.name) === 'irina' && p.twice === undefined) p.twice = 1; });
+    a.twiceSeeded = true;
+  }
   return a;
 }
 
@@ -7891,7 +7897,12 @@ function atdCost(days, pick, people, out, context){
       if (gap <= 1) total += C.inARow; else if (gap === 2) total += C.oneDayBetween;
     }
   });
-  Object.values(weeks).forEach(n => { if (n >= 3) total += C.threeInWeek * (n - 2); else if (n === 2) total += C.twiceInWeek; });
+  const twice = {}; people.forEach(p => twice[p.id] = p.twice ? C.twiceAvoid : 0);
+  Object.keys(weeks).forEach(w => {
+    const n = weeks[w];
+    if (n >= 3) total += C.threeInWeek * (n - 2);
+    else if (n === 2) total += C.twiceInWeek + (twice[w.split('|')[0]] || 0);
+  });
   const mean = people.length ? filled / people.length : 0;
   people.forEach(p => { const d = counts[p.id] - mean; total += C.uneven * d * d; });
   return total;
@@ -8092,13 +8103,16 @@ function viewAtDays(){
     ${atdTeamOpen ? `
       <div class="card" style="margin-bottom:16px;">
         <label class="section">Team</label>
-        <div class="hint" style="margin:0 0 10px;"><b>Fridays</b>: <b>Avoid</b> means only when it has to be; <b>Avoid most</b> comes after that (Addie before Nancy).</div>
+        <div class="hint" style="margin:0 0 10px;"><b>Fridays</b>: <b>Avoid</b> means only when it has to be; <b>Avoid most</b> comes after that (Addie before Nancy). <b>Twice a week</b> is avoided for everyone; <b>Avoid more</b> tries harder for that person (Irina), but still allows it when it has to.</div>
         <div class="orph-table-wrap"><table class="orph-table">
-          <thead><tr><th>Name</th><th>Fridays</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Fridays</th><th>Twice a week</th><th></th></tr></thead>
           <tbody>${a.people.map(p => `<tr>
             <td><input data-atd-pname="${p.id}" value="${escapeAttr(p.name)}" style="width:170px; padding:4px 8px; font-size:13px;" /></td>
             <td><select data-atd-pfri="${p.id}" class="orph-pick">
               ${['Fine', 'Avoid', 'Avoid most'].map((l, i) => `<option value="${i}" ${(p.friday || 0) === i ? 'selected' : ''}>${l}</option>`).join('')}
+            </select></td>
+            <td><select data-atd-ptwice="${p.id}" class="orph-pick">
+              ${['Avoid', 'Avoid more'].map((l, i) => `<option value="${i}" ${(p.twice || 0) === i ? 'selected' : ''}>${l}</option>`).join('')}
             </select></td>
             <td><button data-atd-pdel="${p.id}" class="icon-btn danger" title="Remove ${escapeAttr(p.name)}">${icon('trash', 14)}</button></td>
           </tr>`).join('')}</tbody>
@@ -8177,6 +8191,7 @@ function attachAtDaysHandlers(){
     const p = a.people.find(x => x.id === el.getAttribute('data-atd-pname'));
     if (p && el.value.trim()) { p.name = el.value.trim(); save(); } else render();
   });
+  all('[data-atd-ptwice]', el => el.onchange = () => { const p = a.people.find(x => x.id === el.getAttribute('data-atd-ptwice')); if (p) { p.twice = Number(el.value); save(); } });
   all('[data-atd-pfri]', el => el.onchange = () => { const p = a.people.find(x => x.id === el.getAttribute('data-atd-pfri')); if (p) { p.friday = Number(el.value); save(); } });
   all('[data-atd-pdel]', el => el.onclick = () => {
     const before = JSON.parse(JSON.stringify(a.people));
