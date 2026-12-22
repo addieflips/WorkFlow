@@ -569,6 +569,32 @@
   }
   @media (max-width: 640px){ .home-cards{ grid-template-columns:1fr; } }
 
+  /* Shrinking the menu. Wide windows: a slim strip of icons (.rail, remembered).
+     Narrow windows, where the menu stacks above the page: a single bar that
+     opens on demand (.open) and folds itself away once a page is picked. */
+  .menu-toggle{ margin-left:auto; flex-shrink:0; }
+  .menu-toggle-narrow{ display:none; }
+  .menu-page{ display:none; }
+  @media (min-width: 901px){
+    .sidebar.rail{ width:60px; padding:14px 8px 10px; }
+    .sidebar.rail .logo-row{ flex-direction:column; gap:10px; padding:4px 0 12px; }
+    .sidebar.rail .menu-toggle{ margin:0; }
+    .sidebar.rail .logo-text, .sidebar.rail .nav-item .lbl, .sidebar.rail .nav-item .count,
+    .sidebar.rail .nav-sub, .sidebar.rail .nav-bottom, .sidebar.rail .side-panels, .sidebar.rail .build-stamp{ display:none; }
+    .sidebar.rail .nav-item{ justify-content:center; padding:11px 0; position:relative; }
+    .sidebar.rail .nav-badge{ position:absolute; top:1px; right:1px; font-size:9.5px; padding:0 5px; }
+  }
+  @media (max-width: 900px){
+    .sidebar{ padding:10px 12px; }
+    .logo-row{ padding:0 2px; }
+    .sidebar.open .logo-row{ padding-bottom:12px; }
+    .sidebar:not(.open) > :not(.logo-row){ display:none; }
+    .menu-toggle-wide{ display:none; }
+    .menu-toggle-narrow{ display:inline-flex; padding:6px 12px; }
+    .menu-page{ display:block; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:14px; font-weight:500; }
+    .menu-page::before{ content:'/'; margin-right:8px; color:#D2CEC8; }
+  }
+
   body{ font-size:14px; -webkit-font-smoothing:antialiased; }
   input[type=checkbox], input[type=radio]{ accent-color:var(--ink); cursor:pointer; }
   ::-webkit-scrollbar-thumb{ background:#DAD6D0; }
@@ -684,7 +710,7 @@
 const STORAGE_KEY = 'dispatch-state-v2';
 // Bumped every time this file changes. Shown at the bottom of the sidebar so
 // there is never any doubt about which build the browser is actually running.
-const BUILD_ID = '2026-12-04 · 11';
+const BUILD_ID = '2026-12-22 · 12';
 const DEFAULT_STATE = {
   sender: { name: '', email: '' },
   roles: [
@@ -1148,6 +1174,11 @@ function render(){
   // Scrolling tables inside the page keep their place too.
   const innerScroll = [...document.querySelectorAll('.orph-table-wrap')].map(el => [el.scrollTop, el.scrollLeft]);
 
+  // Going anywhere new folds the narrow-window menu so the page is in view.
+  const foldMenu = menuOpen && menuLastView !== null && menuLastView !== view;
+  if (foldMenu) menuOpen = false;
+  menuLastView = view;
+
   root.innerHTML = `
     <div class="app">
       ${sidebarHtml()}
@@ -1207,6 +1238,7 @@ function render(){
 
   attachHandlers();
   restoreFocus(focusSig);
+  if (foldMenu) window.scrollTo(0, 0);
 }
 
 // ---------------- load failure (fail closed) ----------------
@@ -1355,7 +1387,7 @@ function navRow(item, opts){
   const attr = item.key === 'templates' ? `data-select-folder=""` : `data-nav="${item.key}"`;
   return `
     <div class="nav-row${sub?' nav-row-sub':''}">
-      <div ${attr} class="nav-item${sub?' nav-item-sub':''} ${navIsActive(item.key)?'active':''}" style="flex:1;">
+      <div ${attr} title="${item.label}" class="nav-item${sub?' nav-item-sub':''} ${navIsActive(item.key)?'active':''}" style="flex:1;">
         ${icon(item.ic, sub?13:15)}<span class="lbl">${item.label}</span>
         ${overdue ? `<span class="nav-badge">${overdue}</span>` : (count || waitCount ? `<span class="count">${count || waitCount}</span>` : '')}
       </div>
@@ -1363,14 +1395,29 @@ function navRow(item, opts){
     </div>`;
 }
 
+// menuRail: shrunk to icons on a wide window, remembered in this browser.
+// menuOpen: opened on a narrow window, where it starts folded every time.
+let menuRail = false;
+try { menuRail = localStorage.getItem('menu-rail') === '1'; } catch(e){}
+let menuOpen = false;
+let menuLastView = null;
+
 function sidebarHtml(){
   const onTemplates = ['templates','editor','generate','combineResult'].includes(view);
   const pinned = NAV_ITEMS.filter(i => isPinned(i.key) && i.key !== 'home');
   const moreOpen = showMoreNav || (!pinned.length);
 
+  const here = NAV_ITEMS.concat(PRIMARY_NAV).find(i => navIsActive(i.key));
+  const railLabel = menuRail ? 'Show the full menu' : 'Shrink the menu';
+
   return `
-    <aside class="sidebar">
-      <div class="logo-row"><div class="logo-mark">${icon('sparkle',15)}</div><div class="logo-text">Dispatch</div></div>
+    <aside class="sidebar${menuRail ? ' rail' : ''}${menuOpen ? ' open' : ''}">
+      <div class="logo-row">
+        <div class="logo-mark">${icon('sparkle',15)}</div><div class="logo-text">Dispatch</div>
+        ${here ? `<div class="menu-page">${here.label}</div>` : ''}
+        <button data-menu-rail class="icon-btn menu-toggle menu-toggle-wide" title="${railLabel}" aria-label="${railLabel}" aria-expanded="${!menuRail}">${icon(menuRail ? 'chevronRight' : 'chevronLeft',15)}</button>
+        <button data-menu-open class="btn btn-ghost menu-toggle menu-toggle-narrow" aria-expanded="${menuOpen}">${icon(menuOpen ? 'chevronUp' : 'list',14)} ${menuOpen ? 'Close' : 'Menu'}</button>
+      </div>
 
       <nav class="nav-primary">${PRIMARY_NAV.map(i => navRow(i)).join('')}</nav>
       ${pinned.length ? '<div class="nav-divider"></div>' : ''}
@@ -5570,6 +5617,24 @@ if (!window.__dispatchOutsideClickBound) {
 }
 
 function attachHandlers(){
+  const railBtn = document.querySelector('[data-menu-rail]');
+  if (railBtn) railBtn.onclick = () => {
+    menuRail = !menuRail;
+    try { localStorage.setItem('menu-rail', menuRail ? '1' : '0'); } catch(e){}
+    render();
+    document.querySelector('[data-menu-rail]').focus();
+  };
+  const menuBtn = document.querySelector('[data-menu-open]');
+  if (menuBtn) menuBtn.onclick = () => {
+    menuOpen = !menuOpen;
+    render();
+    document.querySelector('[data-menu-open]').focus();
+  };
+  // Picking the page you're already on should fold the menu too. Runs before
+  // the item's own click handler, which does the re-render.
+  document.querySelectorAll('.sidebar .nav-item[data-nav], .sidebar .nav-item[data-select-folder]').forEach(el => el.addEventListener('click', () => {
+    if (menuOpen) { menuOpen = false; window.scrollTo(0, 0); }
+  }, true));
   document.querySelectorAll('[data-nav]').forEach(el => el.onclick = () => {
     view = el.getAttribute('data-nav');
     if (view==='templates'){ editingTemplateId=null; }
