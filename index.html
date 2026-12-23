@@ -476,6 +476,16 @@
   .qa-error{ margin-top:8px; font-size:12.5px; color:var(--overdue); background:var(--overdue-soft); border-radius:8px; padding:7px 10px; }
   .qa-actions{ display:flex; align-items:center; justify-content:flex-end; gap:8px; margin-top:12px; }
   .qa-actions .hint{ margin-right:auto !important; }
+  .notes-dialog{ width:680px; display:flex; flex-direction:column; max-height:84vh; }
+  .notes-backdrop{ padding-top:8vh; }
+  .notes-task{ font-size:12.5px; color:var(--muted); margin:-4px 0 10px; overflow-wrap:anywhere; max-height:3.2em; overflow:auto; }
+  .notes-dialog textarea.notes-text{ font-size:15px; line-height:1.6; padding:12px 14px; height:48vh; min-height:160px; resize:vertical; }
+  .notes-bar{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
+  .notes-preview{ display:block; width:100%; text-align:left; font:inherit; font-size:13px; line-height:1.5; color:var(--ink); background:#fff; border:1px solid var(--border); border-radius:8px; padding:7px 9px; margin-bottom:6px; cursor:pointer; white-space:pre-wrap; overflow-wrap:anywhere; max-height:200px; overflow-y:auto; }
+  .notes-preview:hover{ border-color:var(--soon); }
+  .notes-preview.is-empty{ color:var(--muted); }
+  button.note-pill{ background:none; border:none; padding:0; font-family:inherit; cursor:pointer; }
+  button.note-pill:hover{ color:var(--soon); text-decoration:underline; }
   @media (max-width: 520px){ .qa-grid{ grid-template-columns:1fr; } }
   .count-edit{ gap:6px; margin-bottom:8px; }
   .count-field{ display:flex; align-items:center; gap:6px; border:1px solid var(--border); border-radius:8px; padding:0 0 0 8px; background:#fff; }
@@ -1012,11 +1022,12 @@ async function saveOnce(){
 // N opens Quick add, unless you're typing somewhere or a dialog is open.
 // Esc closes Quick add.
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && notesPop && !reminderPopups.length) { closeNotesPop(); return; }
   if (e.key === 'Escape' && quickAdd && !quickAdd.saving) { quickAdd = null; render(); return; }
   if ((e.key !== 'n' && e.key !== 'N') || e.ctrlKey || e.metaKey || e.altKey) return;
   const el = document.activeElement;
   if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
-  if (!loadOk || locked || quickAdd || reminderPopups.length) return;
+  if (!loadOk || locked || quickAdd || notesPop || reminderPopups.length) return;
   e.preventDefault();
   openQuickAdd(null);
 });
@@ -1155,6 +1166,7 @@ function render(){
     </div>
     ${toast ? `<div class="toast" role="status">${toast}${toastUndo ? ` <button data-toast-undo class="toast-undo">Undo</button>` : ''}</div>` : ''}
     ${quickAddHtml()}
+    ${notesPopHtml()}
     ${reminderPopupHtml()}
     ${saveProblem ? `<div class="save-problem">${escapeHtml(saveProblem)} <button data-save-retry class="btn btn-ghost" style="padding:4px 10px; font-size:12.5px;">Try again</button></div>` : ''}
   `;
@@ -1189,6 +1201,7 @@ function render(){
   });
   const qaSave = document.querySelector('[data-qa-save]');
   if (qaSave) qaSave.onclick = () => submitQuickAdd();
+  attachNotesPop();
   const retry = document.querySelector('[data-save-retry]');
   if (retry) retry.onclick = () => saveState();
 
@@ -1803,8 +1816,11 @@ function quickAddHtml(){
             </select>
           </div>
         </div>
-        <label class="qa-label" for="qa-notes">Notes</label>
-        <textarea id="qa-notes" data-qa-field="notes" rows="2" placeholder="Optional" ${q.card === '__daily' || q.task ? 'disabled' : ''}>${escapeHtml(q.notes)}</textarea>
+        <div style="display:flex; align-items:flex-end; justify-content:space-between; margin:8px 0 3px;">
+          <label class="qa-label" for="qa-notes" style="margin:0;">Notes</label>
+          <button data-bullets-for="qa-notes" class="btn btn-ghost btn-xs" title="Turn bullet points on or off for the current line, or the lines you select" ${q.card === '__daily' || q.task ? 'disabled' : ''}>${icon('list',11)} Bullets</button>
+        </div>
+        <textarea id="qa-notes" data-qa-field="notes" rows="5" placeholder="Optional" ${q.card === '__daily' || q.task ? 'disabled' : ''}>${escapeHtml(q.notes)}</textarea>
         ${q.error ? `<div class="qa-error" role="alert">${escapeHtml(q.error)}</div>` : ''}
         <div class="qa-actions">
           <span class="hint" style="margin:0;">Enter to save · Esc to close</span>
@@ -1814,6 +1830,116 @@ function quickAddHtml(){
       </div>
     </div>`;
 }
+// ---------------- notes pop-up ----------------
+// A task's notes open in a big window. The text lives in notesPop so a
+// background re-render can't lose it, and every way of closing it saves.
+let notesPop = null;   // { taskId, text, scroll }
+function openNotesPop(id){
+  const t = state.tasks.find(x => x.id === id);
+  if (!t) return;
+  notesPop = { taskId: id, text: t.notes || '', scroll: 0 };
+  render();
+  const ta = document.getElementById('notes-pop-text');
+  if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); ta.scrollTop = ta.scrollHeight; }
+}
+function saveNotesPop(){
+  const t = notesPop && state.tasks.find(x => x.id === notesPop.taskId);
+  if (!t) return;
+  const v = notesPop.text.replace(/(\n?[ \t]*\u2022[ \t]*)+$/, '').trim();   // drop empty bullets left at the end
+  if (v === (t.notes || '')) return;
+  if (v) t.notes = v; else delete t.notes;
+  saveState();
+}
+function closeNotesPop(){ saveNotesPop(); notesPop = null; render(); }
+function notesPopHtml(){
+  const t = notesPop && state.tasks.find(x => x.id === notesPop.taskId);
+  if (!t) return '';
+  return `
+    <div class="qa-backdrop notes-backdrop" data-notes-backdrop>
+      <div class="qa-dialog notes-dialog" role="dialog" aria-modal="true" aria-labelledby="notes-title">
+        <div class="qa-head">
+          <div id="notes-title" class="qa-title">Notes</div>
+          <button data-notes-close class="icon-btn" title="Save and close (Esc)" style="width:28px;height:28px;">${icon('close',12)}</button>
+        </div>
+        <div class="notes-task">${escapeHtml(t.text)}</div>
+        <div class="notes-bar">
+          <button data-bullets-for="notes-pop-text" class="btn btn-ghost btn-sm" title="Turn bullet points on or off for the current line, or the lines you select">${icon('list',12)} Bullets</button>
+        </div>
+        <textarea id="notes-pop-text" class="notes-text" aria-label="Notes" placeholder="Anything worth remembering">${escapeHtml(notesPop.text)}</textarea>
+        <div class="qa-actions">
+          <span class="hint" style="margin:0;">Saves when you close it</span>
+          <button data-notes-close class="btn btn-primary btn-sm">Done</button>
+        </div>
+      </div>
+    </div>`;
+}
+function attachNotesPop(){
+  document.querySelectorAll('[data-open-notes]').forEach(el => el.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openNotesPop(el.getAttribute('data-open-notes')); });
+  document.querySelectorAll('[data-notes-close]').forEach(el => el.onclick = () => closeNotesPop());
+  const back = document.querySelector('[data-notes-backdrop]');
+  if (back) back.onmousedown = (e) => { if (e.target === back) { e.preventDefault(); closeNotesPop(); } };
+  const ta = document.getElementById('notes-pop-text');
+  if (ta) {
+    ta.scrollTop = notesPop.scroll;
+    ta.oninput = () => { if (notesPop) notesPop.text = ta.value; };
+    ta.onscroll = () => { if (notesPop) notesPop.scroll = ta.scrollTop; };
+    ta.onchange = () => saveNotesPop();   // also saved when you click away to another window
+  }
+  document.querySelectorAll('[data-bullets-for]').forEach(btn => {
+    const box = document.getElementById(btn.getAttribute('data-bullets-for'));
+    if (!box) return;
+    btn.onmousedown = (e) => e.preventDefault();   // keep the cursor and selection in the box
+    btn.onclick = () => toggleBullets(box);
+    box.onkeydown = (e) => bulletKeys(e, box);
+  });
+}
+// Swaps part of a text box the way typing would, so Ctrl+Z still works.
+function replaceRange(ta, from, to, text){
+  ta.focus();
+  ta.setSelectionRange(from, to);
+  let ok = false;
+  try { ok = document.execCommand(text ? 'insertText' : 'delete', false, text); } catch(e){}
+  if (!ok) { ta.setRangeText(text, from, to, 'end'); ta.dispatchEvent(new Event('input')); }
+}
+const BULLET_RE = /^([ \t]*)(?:\u2022|[-*](?=[ \t]))[ \t]*/;
+function toggleBullets(ta){
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  const from = v.lastIndexOf('\n', s - 1) + 1;
+  // A selection ending at the very start of a line doesn't include that line.
+  let to = v.indexOf('\n', e > s && v[e - 1] === '\n' ? e - 1 : e);
+  if (to < 0) to = v.length;
+  const lines = v.slice(from, to).split('\n');
+  const full = lines.filter(l => l.trim());
+  const off = full.length > 0 && full.every(l => BULLET_RE.test(l));
+  const out = lines.map(l => off ? l.replace(BULLET_RE, '$1')
+    : !l.trim() && lines.length > 1 ? l
+    : '\u2022 ' + l.replace(BULLET_RE, '$1')).join('\n');
+  const tail = v.length - e;
+  replaceRange(ta, from, to, out);
+  if (s === e) { const at = Math.max(from, ta.value.length - tail); ta.setSelectionRange(at, at); }
+  else ta.setSelectionRange(from, from + out.length);
+}
+// Enter carries the bullet to the next line; Enter on an empty bullet ends the
+// list. Typing "- " or "* " at the start of a line makes a bullet too.
+function bulletKeys(e, ta){
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  const at = ta.selectionStart;
+  const from = ta.value.lastIndexOf('\n', at - 1) + 1;
+  const before = ta.value.slice(from, at);
+  if (e.key === ' ' && at === ta.selectionEnd && /^[ \t]*[-*]$/.test(before)) {
+    e.preventDefault();
+    replaceRange(ta, at - 1, at, '\u2022 ');
+  } else if (e.key === 'Enter') {
+    const m = before.match(/^([ \t]*)\u2022[ \t]*/);
+    if (!m) return;
+    e.preventDefault();
+    const end = ta.value.indexOf('\n', at);
+    const rest = ta.value.slice(ta.selectionEnd, end < 0 ? undefined : Math.max(end, ta.selectionEnd));
+    if (at === ta.selectionEnd && m[0] === before && !rest.trim()) replaceRange(ta, from, at, '');
+    else replaceRange(ta, at, ta.selectionEnd, '\n' + m[1] + '\u2022 ');
+  }
+}
+
 async function submitQuickAdd(){
   const q = quickAdd;
   if (!q || q.saving) return;   // no double submits
@@ -2484,7 +2610,7 @@ function taskEditorPanel(t){
         </div>
       </div>
       <label class="hint" style="display:block; margin-bottom:2px;">Notes</label>
-      <textarea data-task-notes="${t.id}" rows="2" placeholder="Anything worth remembering" style="font-size:12.5px; padding:5px 7px; margin-bottom:6px;">${escapeHtml(t.notes || '')}</textarea>
+      <button data-open-notes="${t.id}" class="notes-preview${t.notes ? '' : ' is-empty'}" title="Open notes in a bigger window">${t.notes ? escapeHtml(t.notes) : 'Add notes...'}</button>
       <button data-close-task-editor class="btn btn-ghost" style="padding:4px 10px; font-size:12px;">Done</button>
     </div>
   `;
@@ -2528,7 +2654,7 @@ function cardTaskRow(t, currentCatId, opts){
     : '';
   const wd = t.waitingOn ? waitDays(t) : null;
   const prio = t.priority === 'high' ? `<span class="prio-pill prio-high" title="High priority">High</span>` : t.priority === 'low' ? `<span class="prio-pill" title="Low priority">Low</span>` : '';
-  const badges = `${prio}${others.length ? `<span class="also-in" title="Also in ${escapeAttr(others.join(', '))}">${icon('copy',10)}${others.length}</span>` : ''}${dupeBadge}${dueBadge(t)}${t.waitingOn ? ` <span class="wait-pill" title="Waiting on ${escapeAttr(t.waitingOn)}${wd !== null ? ' for ' + wd + ' day' + (wd === 1 ? '' : 's') : ''}">${escapeHtml(t.waitingOn)}${wd !== null ? ' · ' + wd + 'd' : ''}</span>` : ''}${t.notes ? `<span class="note-pill" title="${escapeAttr(t.notes)}">${icon('list',10)} Note</span>` : ''}`;
+  const badges = `${prio}${others.length ? `<span class="also-in" title="Also in ${escapeAttr(others.join(', '))}">${icon('copy',10)}${others.length}</span>` : ''}${dupeBadge}${dueBadge(t)}${t.waitingOn ? ` <span class="wait-pill" title="Waiting on ${escapeAttr(t.waitingOn)}${wd !== null ? ' for ' + wd + ' day' + (wd === 1 ? '' : 's') : ''}">${escapeHtml(t.waitingOn)}${wd !== null ? ' · ' + wd + 'd' : ''}</span>` : ''}${t.notes ? `<button data-open-notes="${t.id}" class="note-pill" title="${escapeAttr(t.notes)}">${icon('list',10)} Note</button>` : ''}`;
   // This used to be a <label>, which meant clicking the text to select or fix it
   // ticked the checkbox. Only the checkbox itself toggles now, and the text is a
   // real input you can type in, select, and copy out of.
@@ -6541,14 +6667,6 @@ function attachHandlers(){
     if (!t) return;
     if (el.value === 'normal') delete t.priority; else t.priority = el.value;
     saveState(); render();
-  });
-  // Saved on change (blur) like the task text, so typing isn't interrupted.
-  document.querySelectorAll('[data-task-notes]').forEach(el => el.onchange = () => {
-    const t = state.tasks.find(x => x.id === el.getAttribute('data-task-notes'));
-    if (!t) return;
-    const v = el.value.trim();
-    if (v) t.notes = v; else delete t.notes;
-    saveState();
   });
   document.querySelectorAll('[data-task-due]').forEach(el => el.onchange = () => {
     const t = state.tasks.find(x => x.id === el.getAttribute('data-task-due'));
